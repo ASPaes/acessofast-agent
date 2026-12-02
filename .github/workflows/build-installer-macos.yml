@@ -1,11 +1,11 @@
 name: Build AcessoFast Installer (macOS)
-run-name: "Instalador macOS — ${{ inputs.versao || '1.0.0' }}"
+run-name: "Instalador macOS — ${{ inputs.versao || '1.1.0' }}"
 
 # Monta o AcessoFast.pkg: o equivalente do AcessoFastSetup.exe para Mac.
 #
 # Junta as mesmas pecas do instalador do Windows:
-#   - o APP NOVO (artifact do build-app-macos.yml), uma copia para Apple Silicon e outra para
-#     Intel — o postinstall deixa so a do processador da maquina;
+#   - o APP NOVO (artifact do build-app-macos.yml): um so, UNIVERSAL (universal: Apple Silicon + Intel),
+#     assinado com o certificado do AcessoFast — o mesmo que o auto-update instala depois;
 #   - o AGENTE (build-agent-macos.yml, chamado aqui: o mesmo binario que um release levaria);
 #   - os SCRIPTS e os tres servicos do launchd (installer/macos/, versionados).
 #
@@ -31,7 +31,7 @@ on:
       versao:
         description: "Versao do instalador do Mac (ex: 1.0.0)"
         required: true
-        default: "1.0.0"
+        default: "1.1.0"
         type: string
       app_run_id:
         description: "Run id do build-app-macos.yml. Vazio = ultimo bem-sucedido."
@@ -53,6 +53,11 @@ on:
         required: false
         default: "feat/macos"
         type: string
+      publicar_app:
+        description: "Publicar tambem o app no release app-<versao> (catalogo do auto-update)"
+        required: true
+        default: false
+        type: boolean
   push:
     branches: [feat/macos-pronto]
     paths:
@@ -65,7 +70,7 @@ permissions:
   actions: read # o gh run download buscar o artifact do app
 
 env:
-  VERSAO: ${{ inputs.versao || '1.0.0' }}
+  VERSAO: ${{ inputs.versao || '1.1.0' }}
 
 jobs:
   app:
@@ -74,6 +79,7 @@ jobs:
     with:
       ref: ${{ inputs.ref_app || 'feat/macos' }}
       arquiteturas: ambos
+      publicar: ${{ inputs.publicar_app == true }}
     secrets: inherit
 
   agente:
@@ -107,11 +113,11 @@ jobs:
         if: needs.app.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          pattern: acessofast-app-macos-*
+          name: acessofast-app-macos-universal
           path: app
 
       # O app so existe como artifact (30 dias). Expirou -> compilar de novo (compilar_app).
-      - name: Preparar o app (Apple Silicon e Intel)
+      - name: Preparar o app (universal)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -131,29 +137,24 @@ jobs:
             echo "::notice::app vem do run $RUN"
             gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --dir app
           fi
-          for arq in arm64 x86_64; do
-            z="$(find app -name "AcessoFast-*-$arq.zip" | head -1)"
-            if [ -z "$z" ]; then
-              echo "::error::faltou o app para $arq (o build do app precisa ser 'ambos')."
-              exit 1
-            fi
-            mkdir -p "app-$arq"
-            ditto -x -k "$z" "app-$arq"
-            v="$(cat "app-$arq/AcessoFast.app/Contents/MacOS/acessofast-versao.txt")"
-            echo "app $arq: $v"
-            echo "VERSAO_APP_$arq=$v" >> "$GITHUB_ENV"
-          done
+          z="$(find app -name "AcessoFast-*-macos.zip" | head -1)"
+          if [ -z "$z" ]; then
+            echo "::error::faltou o app universal (o build do app precisa ser 'ambos')."
+            exit 1
+          fi
+          mkdir -p app-universal
+          ditto -x -k "$z" app-universal
+          v="$(cat app-universal/AcessoFast.app/Contents/MacOS/acessofast-versao.txt)"
+          echo "app universal: $v"
+          echo "VERSAO_APP=$v" >> "$GITHUB_ENV"
 
       # A arvore como ela fica no disco do cliente; o pkgbuild copia para a raiz.
       - name: Montar o payload
         run: |
           set -euo pipefail
-          [ "$VERSAO_APP_arm64" = "$VERSAO_APP_x86_64" ] || { echo "::error::os dois apps tem versoes diferentes ($VERSAO_APP_arm64 / $VERSAO_APP_x86_64)"; exit 1; }
-          PAC="root/Library/Application Support/AcessoFast-pacote"
           BASE="root/Library/Application Support/AcessoFast"
-          mkdir -p "$PAC/arm64" "$PAC/x86_64" "$BASE" root/Library/LaunchDaemons root/Library/LaunchAgents
-          ditto app-arm64/AcessoFast.app "$PAC/arm64/AcessoFast.app"
-          ditto app-x86_64/AcessoFast.app "$PAC/x86_64/AcessoFast.app"
+          mkdir -p root/Applications "$BASE" root/Library/LaunchDaemons root/Library/LaunchAgents
+          ditto app-universal/AcessoFast.app root/Applications/AcessoFast.app
 
           cp payload-agente/acessofast-agent "$BASE/acessofast-agent"
           chmod 755 "$BASE/acessofast-agent"
@@ -176,20 +177,20 @@ jobs:
       - name: Conferir os apps
         run: |
           set -euo pipefail
-          for arq in arm64 x86_64; do
-            app="root/Library/Application Support/AcessoFast-pacote/$arq/AcessoFast.app"
-            codesign --verify --deep --strict "$app"
-            archs="$(lipo -archs "$app/Contents/MacOS/AcessoFast")"
-            case "$archs" in *"$arq"*) ;; *) echo "::error::$arq: o executavel e $archs"; exit 1 ;; esac
-            [ -f "$app/Contents/Resources/custom_.txt" ] || { echo "::error::$arq sem custom_.txt em Resources"; exit 1; }
-            [ -x "$app/Contents/MacOS/service" ] || { echo "::error::$arq sem o binario service"; exit 1; }
-            echo "ok $arq ($archs)"
+          app="root/Applications/AcessoFast.app"
+          codesign --verify --deep --strict "$app"
+          codesign -dvv "$app" 2>&1 | grep -q "Authority=AcessoFast" || { echo "::error::o app nao esta assinado pelo certificado AcessoFast"; exit 1; }
+          for bin in AcessoFast service; do
+            archs="$(lipo -archs "$app/Contents/MacOS/$bin")"
+            case "$archs" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "::error::$bin nao e universal ($archs)"; exit 1 ;; esac
           done
+          [ -f "$app/Contents/Resources/custom_.txt" ] || { echo "::error::sem custom_.txt em Resources"; exit 1; }
+          echo "app ok: $(lipo -archs "$app/Contents/MacOS/AcessoFast"), assinado AcessoFast"
           lipo -archs "root/Library/Application Support/AcessoFast/acessofast-agent"
 
-      # Os dois apps tem o mesmo identificador de bundle. Sem isto o Installer do Mac
-      # "realoca": acha um AcessoFast.app ja instalado e grava por cima DELE em vez de na pasta
-      # de passagem, e o postinstall nao encontra o que esperava.
+      # Sem isto o Installer do Mac "realoca": acha um AcessoFast.app com o mesmo identificador
+      # em outra pasta (uma copia arrastada para a Mesa, por exemplo) e grava por cima DELA em
+      # vez de em /Applications, onde os servicos e o agente procuram.
       - name: pkgbuild
         run: |
           set -euo pipefail
@@ -263,7 +264,7 @@ jobs:
           rm -rf expandido && pkgutil --expand AcessoFast.pkg expandido
           ls -la expandido/componente.pkg/Scripts
           head -c 40 expandido/componente.pkg/Scripts/postinstall | od -c | head -3
-          echo "::notice::AcessoFast.pkg ${{ env.VERSAO }}: app $VERSAO_APP_arm64 (Apple Silicon + Intel), $(du -h AcessoFast.pkg | cut -f1)"
+          echo "::notice::AcessoFast.pkg ${{ env.VERSAO }}: app $VERSAO_APP (universal: Apple Silicon + Intel), $(du -h AcessoFast.pkg | cut -f1)"
 
       - name: Publicar artefato
         uses: actions/upload-artifact@v4
@@ -281,7 +282,7 @@ jobs:
           set -euo pipefail
           TAG="macos-${{ env.VERSAO }}"
           printf '%s\n\n%s\n\n%s\n' \
-            "Instalador do AcessoFast para Mac (Apple Silicon e Intel). App ${VERSAO_APP_arm64}, agente do commit ${GITHUB_SHA::7}." \
+            "Instalador do AcessoFast para Mac (Apple Silicon e Intel). App ${VERSAO_APP}, agente do commit ${GITHUB_SHA::7}." \
             "Sem assinatura da Apple ainda: na primeira vez, Ajustes do Sistema > Privacidade e Seguranca > Abrir Mesmo Assim. Depois de instalar, ligar o AcessoFast em Gravacao de Tela e Acessibilidade (a tela do app mostra o que falta)." \
             'Desinstalar: sudo "/Library/Application Support/AcessoFast/desinstalar.sh"' > notas.md
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -301,7 +302,7 @@ jobs:
             echo "## AcessoFast para Mac ${{ env.VERSAO }}"
             echo
             if [ -n "${LINK:-}" ]; then echo "**Download:** $LINK"; echo; fi
-            echo "App ${VERSAO_APP_arm64:-?} (Apple Silicon e Intel) + agente + tres servicos do launchd."
+            echo "App ${VERSAO_APP:-?} (Apple Silicon e Intel) + agente + tres servicos do launchd."
             echo
             echo "- Nao pede codigo: o computador e adotado pelo ID, como no instalador do Windows."
             echo "- Quem usa o Mac liga Gravacao de Tela e Acessibilidade nos Ajustes (nenhum instalador pode); a tela Inicio do app mostra o que falta."

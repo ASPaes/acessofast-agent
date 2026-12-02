@@ -25,33 +25,23 @@ UID_CONSOLE="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
 echo "AcessoFast: pos-instalacao iniciada"
 
 # ---------------------------------------------------------------------------
-# 0. O app certo para este processador
+# 0. O app
 # ---------------------------------------------------------------------------
-# O .pkg leva DUAS copias do app, uma para Apple Silicon e outra para Intel, numa pasta de
-# passagem; aqui fica a do processador desta maquina, em /Applications, e a pasta some. Um
-# .pkg so para qualquer Mac, como o AcessoFastSetup.exe e um so para qualquer Windows.
-#
-# hw.optional.arm64 vale 1 em Apple Silicon mesmo quando o instalador roda sob o Rosetta
-# (uname -m mentiria nesse caso).
-PACOTE="/Library/Application Support/AcessoFast-pacote"
-if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
-	ARQ=arm64
+# O .pkg traz um AcessoFast.app UNIVERSAL (Apple Silicon + Intel), direto em /Applications,
+# assinado com o certificado do AcessoFast — o mesmo que as atualizacoes automaticas trazem,
+# o que faz o Mac manter as permissoes de uma versao para a outra.
+APP=/Applications/AcessoFast.app
+if [ -d "$APP" ]; then
+	chown -R root:wheel "$APP"
+	# O app veio da internet dentro do .pkg; sem a marca de quarentena o Mac nao pergunta de
+	# novo na primeira abertura (o .pkg ja foi liberado por quem instalou).
+	xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+	echo "AcessoFast: app instalado ($(cat "$APP/Contents/MacOS/acessofast-versao.txt" 2>/dev/null))"
 else
-	ARQ=x86_64
+	echo "AcessoFast: ERRO — $APP nao foi instalado"
 fi
-if [ -d "$PACOTE/$ARQ/AcessoFast.app" ]; then
-	rm -rf /Applications/AcessoFast.app
-	# ditto, e nao cp: preserva os links simbolicos dos frameworks e a assinatura do bundle.
-	ditto "$PACOTE/$ARQ/AcessoFast.app" /Applications/AcessoFast.app
-	chown -R root:wheel /Applications/AcessoFast.app
-	echo "AcessoFast: app instalado ($ARQ)"
-else
-	echo "AcessoFast: ERRO — o pacote nao trouxe o app para $ARQ"
-fi
-rm -rf "$PACOTE"
-# O app veio da internet dentro do .pkg; sem a marca de quarentena o Mac nao pergunta de novo
-# na primeira abertura (o .pkg ja foi liberado por quem instalou).
-xattr -dr com.apple.quarantine /Applications/AcessoFast.app 2>/dev/null || true
+# Sobra do instalador 1.0.0 (que trazia uma copia por processador numa pasta de passagem).
+rm -rf "/Library/Application Support/AcessoFast-pacote"
 
 # ---------------------------------------------------------------------------
 # 1. Diretorio de dados do agente

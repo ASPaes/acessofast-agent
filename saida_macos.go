@@ -240,3 +240,21 @@ func pidsPorNomeDaSaida(saidaPs, nome string) map[uint32]bool {
 	}
 	return pids
 }
+
+// janelaAbertaNaSaida diz, pela saida de `ps -axo pid=,args=`, se a JANELA do app esta aberta:
+// o executavel do app sem nenhum dos argumentos dos processos de fundo (--server, --cm,
+// --service, --tray). Os de fundo voltam sozinhos pelo launchd; a janela, so se alguem abrir.
+func janelaAbertaNaSaida(saidaPs, exe string) bool {
+	for _, linha := range strings.Split(saidaPs, "\n") {
+		linha = strings.TrimSpace(linha)
+		i := strings.Index(linha, exe)
+		if i < 0 {
+			continue
+		}
+		resto := strings.TrimSpace(linha[i+len(exe):])
+		if resto == "" || !strings.HasPrefix(resto, "--") {
+			return true
+		}
+	}
+	return false
+}

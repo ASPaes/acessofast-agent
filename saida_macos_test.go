@@ -377,3 +377,21 @@ func TestPidsPorNomeDaSaida(t *testing.T) {
 		t.Errorf("caminho com espaco: %v, esperava {9001}", got)
 	}
 }
+
+// A janela do app volta depois da atualizacao so se estava aberta. Os processos de fundo
+// (--server, --cm, --tray) nao contam: voltam sozinhos pelo launchd.
+func TestJanelaAbertaNaSaida(t *testing.T) {
+	exe := "/Applications/AcessoFast.app/Contents/MacOS/AcessoFast"
+	fundo := "  10 " + exe + " --server\n" +
+		"  11 " + exe + " --cm\n" +
+		"  12 /Applications/AcessoFast.app/Contents/MacOS/service\n"
+	if janelaAbertaNaSaida(fundo, exe) {
+		t.Error("so processos de fundo: a janela nao devia contar como aberta")
+	}
+	if !janelaAbertaNaSaida(fundo+"  13 "+exe+"\n", exe) {
+		t.Error("o executavel sem argumento e a janela aberta")
+	}
+	if !janelaAbertaNaSaida(fundo+"  14 "+exe+" -psn_0_12345\n", exe) {
+		t.Error("aberto pelo Finder (-psn_...) tambem e a janela")
+	}
+}

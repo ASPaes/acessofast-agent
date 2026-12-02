@@ -585,3 +585,18 @@ func trancaPastaMarca(dir string) error {
 
 // appAutoUpdate: o agente instala o app novo que o painel mandar (atualiza_app.go).
 const appAutoUpdate = true
+
+// appPacoteSufixo: o release do app no Windows e o executavel unico (AcessoFast-<versao>.exe).
+const appPacoteSufixo = ".exe"
+
+// instalaApp roda o executavel unico com --silent-install, como o instalador de producao.
+// Ele nao retorna sozinho (o instalador de producao tambem so espera e confere): dispara,
+// nao espera o processo, e quem confere o resultado e o aplicaAtualizacaoDoApp.
+func instalaApp(pacote, versao string) error {
+	cmd := exec.Command(pacote, "--silent-install")
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("nao consegui iniciar o instalador: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}

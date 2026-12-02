@@ -18,9 +18,16 @@ run-name: "App AcessoFast macOS — ${{ inputs.ref }} (${{ inputs.arquiteturas }
 #   5. scripts/macos.sh montar: custom_.txt em Contents/Resources, versao, conferencias,
 #      assinatura ad-hoc.
 #
-# Sai um .zip por processador (Apple Silicon e Intel), que o build-installer-macos.yml junta
-# num .pkg so. Sem certificado Developer ID a assinatura e ad-hoc: o app roda, mas quem baixa
-# o .pkg da internet precisa liberar em Ajustes > Privacidade e Seguranca na primeira vez.
+# Sai um .zip por processador e, juntando os dois, o app UNIVERSAL (Apple Silicon + Intel)
+# assinado com o certificado do AcessoFast (segredo MACOS_APP_P12, criado em 02/12/2026). E o
+# universal que vai no .pkg e no auto-update. Sempre o MESMO certificado: e ele que faz o Mac
+# reconhecer cada versao nova como o mesmo app e manter Gravacao de Tela e Acessibilidade.
+# Nao e certificado da Apple: o "Abrir Mesmo Assim" da primeira instalacao continua.
+#
+# PUBLICAR (auto-update): com "publicar", o .zip universal entra no release app-<versao> (o
+# mesmo do .exe do Windows, quando a versao e a mesma) e o resumo traz o SQL do client_releases
+# com platform 'darwin'. O publicar-app.sh do acessofast-desktop dispara isto sozinho depois do
+# release do Windows, com a MESMA versao e o MESMO commit.
 
 on:
   workflow_dispatch:
@@ -39,6 +46,16 @@ on:
           - ambos
           - arm64
           - intel
+      versao:
+        description: "Versao do app (AAAA.MM.DD-sha7), a MESMA do Windows. Vazio = data de hoje + commit."
+        required: false
+        default: ""
+        type: string
+      publicar:
+        description: "Publicar no release app-<versao> e gerar o SQL do catalogo (auto-update)"
+        required: true
+        default: false
+        type: boolean
   # Chamado pelo build-installer-macos.yml, que compila o app e monta o .pkg na mesma execucao.
   workflow_call:
     inputs:
@@ -50,9 +67,17 @@ on:
         required: false
         default: "ambos"
         type: string
+      versao:
+        required: false
+        default: ""
+        type: string
+      publicar:
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: read
+  contents: write # o release app-<versao>, so quando "publicar"
 
 env:
   APPNAME: "AcessoFast"
@@ -71,6 +96,7 @@ jobs:
       sha: ${{ steps.versoes.outputs.sha }}
       versao: ${{ steps.versoes.outputs.versao }}
       matriz: ${{ steps.matriz.outputs.job }}
+      universal: ${{ steps.matriz.outputs.universal }}
     steps:
       # Sem as vars, o sed troca o relay por string VAZIA e o build fica verde entregando um
       # app que nao conecta em lugar nenhum.
@@ -96,7 +122,13 @@ jobs:
           set -euo pipefail
           rd="$(tr -d '[:space:]' < desktop/versao-rustdesk.txt)"
           sha="$(git -C desktop rev-parse HEAD)"
-          versao="$(date -u +%Y.%m.%d)-${sha::7}"
+          versao="${{ inputs.versao }}"
+          if [ -z "$versao" ]; then
+            versao="$(date -u +%Y.%m.%d)-${sha::7}"
+          fi
+          echo "$versao" | grep -Eq '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7}$' || { echo "::error::versao invalida: $versao"; exit 1; }
+          # A versao diz de qual commit o app saiu; um rotulo de outro commit seria mentira.
+          [ "${versao##*-}" = "${sha::7}" ] || { echo "::error::a versao $versao nao e do commit ${sha::7}"; exit 1; }
           echo "rustdesk=$rd" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "versao=$versao" >> "$GITHUB_OUTPUT"
@@ -107,12 +139,14 @@ jobs:
           # macos-15 e Apple Silicon; macos-15-intel e o Intel. (O macos-14 foi aposentado: "configuration not supported" em 02/12/2026.)
           arm='{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","extra":"--screencapturekit"}'
           intel='{"target":"x86_64-apple-darwin","os":"macos-15-intel","arch":"x86_64","extra":""}'
+          uni=false
           case "${{ inputs.arquiteturas }}" in
             arm64) m="[$arm]" ;;
             intel) m="[$intel]" ;;
-            *)     m="[$arm,$intel]" ;;
+            *)     m="[$arm,$intel]"; uni=true ;;
           esac
           echo "job=$m" >> "$GITHUB_OUTPUT"
+          echo "universal=$uni" >> "$GITHUB_OUTPUT"
 
   generate-bridge:
     needs: preflight
@@ -278,3 +312,125 @@ jobs:
             echo "acessofast-desktop \`${{ needs.preflight.outputs.sha }}\`, RustDesk ${{ needs.preflight.outputs.rustdesk }}."
             echo "O .pkg sai do **Build AcessoFast Installer (macOS)**, que pega este run."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Um app so para os dois processadores, assinado com o certificado do AcessoFast.
+  universal:
+    name: Universal e assinatura
+    needs: [preflight, build]
+    if: ${{ needs.preflight.outputs.universal == 'true' }}
+    runs-on: macos-15
+    env:
+      VERSAO_APP: ${{ needs.preflight.outputs.versao }}
+    steps:
+      - name: Checkout deste repo (assinatura do manifesto)
+        uses: actions/checkout@v4
+        with:
+          path: agente
+
+      - name: Checkout do app (scripts/macos.sh)
+        uses: actions/checkout@v4
+        with:
+          repository: ASPaes/acessofast-desktop
+          ref: ${{ needs.preflight.outputs.sha }}
+          ssh-key: ${{ secrets.DESKTOP_DEPLOY_KEY }}
+          path: desktop
+
+      - name: Baixar os dois apps
+        uses: actions/download-artifact@v4
+        with:
+          pattern: acessofast-app-macos-*
+          path: por-arq
+
+      - name: Juntar (lipo)
+        run: |
+          set -euo pipefail
+          for arq in arm64 x86_64; do
+            z="$(find por-arq -name "AcessoFast-*-$arq.zip" | head -1)"
+            [ -n "$z" ] || { echo "::error::faltou o app $arq"; exit 1; }
+            mkdir -p "app-$arq" && ditto -x -k "$z" "app-$arq"
+          done
+          APPNAME=AcessoFast bash desktop/scripts/macos.sh universal app-arm64/AcessoFast.app app-x86_64/AcessoFast.app AcessoFast.app
+
+      # Chaveiro temporario: a chave privada nao encosta no chaveiro do runner nem sobrevive ao
+      # job. O certificado e nosso (nao da Apple), entao o runner precisa confiar nele para o
+      # codesign aceitar a identidade.
+      - name: Assinar com o certificado do AcessoFast
+        env:
+          P12_BASE64: ${{ secrets.MACOS_APP_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_APP_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "${P12_BASE64:-}" ] || { echo "::error::segredo MACOS_APP_P12 ausente: sem ele o Mac esqueceria as permissoes a cada versao."; exit 1; }
+          KC="$RUNNER_TEMP/af-assinatura.keychain-db"
+          KCPW="$(uuidgen)"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          echo "$P12_BASE64" | base64 -d > "$RUNNER_TEMP/af.p12"
+          security import "$RUNNER_TEMP/af.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/af.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security find-certificate -c AcessoFast -p "$KC" > "$RUNNER_TEMP/af.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/af.pem"
+          ID="$(security find-certificate -c AcessoFast -Z "$KC" | awk '/SHA-1/{print $3; exit}')"
+          echo "::notice::assinando com o certificado AcessoFast (SHA-1 $ID)"
+          APPNAME=AcessoFast bash desktop/scripts/macos.sh assinar AcessoFast.app "$ID"
+          codesign -dvv AcessoFast.app 2>&1 | grep -E "Authority|Identifier|TeamIdentifier" || true
+          codesign -dvv AcessoFast.app 2>&1 | grep -q "Authority=AcessoFast" || { echo "::error::o app nao saiu assinado pelo certificado AcessoFast"; exit 1; }
+
+      - name: Compactar o universal
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent AcessoFast.app "AcessoFast-${VERSAO_APP}-macos.zip"
+          ls -la AcessoFast-*-macos.zip
+          echo "::notice::app universal $VERSAO_APP: $(lipo -archs AcessoFast.app/Contents/MacOS/AcessoFast), minimo macOS $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' AcessoFast.app/Contents/Info.plist)"
+
+      - name: Publicar artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: acessofast-app-macos-universal
+          path: AcessoFast-*-macos.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Setup Go (assinatura do manifesto)
+        if: inputs.publicar
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agente/go.mod
+
+      # Mesmo esquema do assina-app.yml do Windows: a chave so existe aqui no CI.
+      - name: Release app-${{ needs.preflight.outputs.versao }} e SQL do catalogo (darwin)
+        if: inputs.publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_UPDATE_SIGNING_KEY: ${{ secrets.AGENT_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          TAG="app-$VERSAO_APP"
+          ARQ="AcessoFast-${VERSAO_APP}-macos.zip"
+          SHA256="$(shasum -a 256 "$ARQ" | cut -d' ' -f1)"
+          SIG="$(cd agente && go run ./tools/sign-manifest -produto app -version "$VERSAO_APP" -sha256 "$SHA256")"
+          printf '%s\n' "$SIG" > assinatura-app-macos.txt
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest=false --prerelease \
+              --title "App AcessoFast $VERSAO_APP" \
+              --notes "Versao do app AcessoFast instalada pelo agente (atualiza_app.go). Publicar nao instala nada: so o alvo em client_releases/address_book instala." \
+              || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          fi
+          gh release upload "$TAG" "$ARQ" assinatura-app-macos.txt --clobber --repo "$GITHUB_REPOSITORY"
+          URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$ARQ"
+          SQL="insert into public.client_releases (version, platform, url, sha256, signature, notes) values ('$VERSAO_APP', 'darwin', '$URL', '$SHA256', '$SIG', 'app AcessoFast $VERSAO_APP (Mac)');"
+          echo "::group::SQL para catalogar o Mac"
+          echo "$SQL"
+          echo "::endgroup::"
+          {
+            echo "## App AcessoFast $VERSAO_APP para Mac publicado"
+            echo
+            echo "Catalogar (nao instala nada; a tela Atualizacoes libera Windows e Mac juntos quando as duas linhas existem):"
+            echo '```sql'
+            echo "$SQL"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+

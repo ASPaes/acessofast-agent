@@ -71,6 +71,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -537,7 +538,121 @@ func trancaPastaMarca(dir string) error {
 	return nil
 }
 
-// appAutoUpdate: NAO no macOS, por enquanto. O catalogo de versoes do app (client_releases)
-// so tem o executavel do Windows, e o servidor ainda nao separa por plataforma: instalar o
-// que viesse seria rodar um .exe num Mac. O app do Mac se atualiza reinstalando o .pkg.
-const appAutoUpdate = false
+// appAutoUpdate: o agente do Mac tambem instala o app que o painel mandar. O catalogo
+// (client_releases) tem uma linha por plataforma com a MESMA versao, e o servidor so
+// oferece a linha 'darwin' para Mac (resolve_client_update).
+//
+// Isto so presta porque o app e assinado sempre com o MESMO certificado (o nosso, criado em
+// 02/12/2026; segredo MACOS_APP_P12). As permissoes de Gravacao de Tela e Acessibilidade
+// ficam presas a assinatura: com a assinatura descartavel (ad-hoc) cada versao nova seria um
+// app desconhecido para o Mac, e quem acessa veria tela preta ate alguem religar a mao.
+const appAutoUpdate = true
+
+// appPacoteSufixo: o release do app no Mac e um .zip com o AcessoFast.app universal
+// (Apple Silicon + Intel), feito com ditto (preserva links simbolicos e a assinatura).
+const appPacoteSufixo = ".zip"
+
+const (
+	appBundle       = "/Applications/AcessoFast.app"
+	appBundleAntigo = "/Applications/.AcessoFast-antigo.app" // escondido, so durante a troca
+	plistDaemonApp  = "/Library/LaunchDaemons/com.carriez.AcessoFast_service.plist"
+	plistAgentApp   = "/Library/LaunchAgents/com.carriez.AcessoFast_server.plist"
+)
+
+// instalaApp troca o AcessoFast.app de /Applications pelo do pacote. Mesmo efeito do
+// --silent-install do Windows: para o cliente, troca a pasta, sobe de novo. A config (ID,
+// senha) mora em ~/Library/Preferences e nao e tocada.
+//
+// Antes de mexer em qualquer coisa confere o pacote por dentro: a versao gravada no bundle,
+// que o executavel roda neste Mac e que a assinatura do bundle esta inteira. So entao para
+// os servicos. Se a troca falhar no meio, o app antigo volta para o lugar.
+func instalaApp(pacote, versao string) error {
+	tmp := filepath.Join(updateDir, "app-"+versao)
+	_ = os.RemoveAll(tmp)
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", tmp, err)
+	}
+	defer os.RemoveAll(tmp)
+
+	if out, err := exec.Command("/usr/bin/ditto", "-x", "-k", pacote, tmp).CombinedOutput(); err != nil {
+		return fmt.Errorf("descompactar: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	novo := filepath.Join(tmp, "AcessoFast.app")
+	if v := versaoNaPasta(filepath.Join(novo, "Contents", "MacOS")); v != versao {
+		return fmt.Errorf("o pacote traz a versao %q, esperava %s", v, versao)
+	}
+	if err := confereFormatoDoBinario(filepath.Join(novo, "Contents", "MacOS", "AcessoFast")); err != nil {
+		return fmt.Errorf("pacote recusado: %w", err)
+	}
+	if out, err := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", novo).CombinedOutput(); err != nil {
+		return fmt.Errorf("assinatura do bundle nao confere: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	janelaAberta := appJanelaAberta()
+	paraCliente()
+	defer sobeCliente(janelaAberta)
+
+	_ = os.RemoveAll(appBundleAntigo)
+	if err := os.Rename(appBundle, appBundleAntigo); err != nil {
+		return fmt.Errorf("tirar o app antigo do lugar: %w", err)
+	}
+	if err := os.Rename(novo, appBundle); err != nil {
+		// Outro volume (nao deveria acontecer no APFS): copia, que preserva links e assinatura.
+		if out, err2 := exec.Command("/usr/bin/ditto", novo, appBundle).CombinedOutput(); err2 != nil {
+			_ = os.RemoveAll(appBundle)
+			if rerr := os.Rename(appBundleAntigo, appBundle); rerr != nil {
+				logln("FATAL app: %s ficou sem app e a restauracao falhou (%v); o antigo esta em %s", appBundle, rerr, appBundleAntigo)
+			}
+			return fmt.Errorf("colocar o app novo no lugar: %v (%s)", err2, strings.TrimSpace(string(out)))
+		}
+	}
+	_ = exec.Command("/usr/sbin/chown", "-R", "root:wheel", appBundle).Run()
+	_ = exec.Command("/usr/bin/xattr", "-dr", "com.apple.quarantine", appBundle).Run()
+	_ = os.RemoveAll(appBundleAntigo)
+	return nil
+}
+
+// appJanelaAberta: a janela do app (o executavel sem --server/--cm/--service) esta aberta?
+// Se estava, ela volta depois da troca.
+func appJanelaAberta() bool {
+	out, err := exec.Command("ps", "-axo", "pid=,args=").Output()
+	if err != nil {
+		return false
+	}
+	return janelaAbertaNaSaida(string(out), clientAppExe)
+}
+
+// paraCliente derruba os dois servicos do cliente e a janela, para o bundle poder ser trocado.
+func paraCliente() {
+	if uid, ok := uidDoConsole(); ok {
+		_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d/%s", uid, clientAgentLabel)).Run()
+	}
+	_ = exec.Command("launchctl", "bootout", "system/"+clientDaemonLabel).Run()
+	_ = exec.Command("pkill", "-x", "AcessoFast").Run()
+	_ = exec.Command("pkill", "-f", "/Applications/AcessoFast.app/Contents/MacOS/service").Run()
+	time.Sleep(2 * time.Second)
+}
+
+// sobeCliente sobe os servicos de novo (do mesmo jeito que o postinstall do .pkg) e reabre a
+// janela se ela estava aberta. Como o USUARIO, nunca como root.
+func sobeCliente(reabrirJanela bool) {
+	if out, err := exec.Command("launchctl", "bootstrap", "system", plistDaemonApp).CombinedOutput(); err != nil {
+		logln("app: bootstrap %s: %v (%s)", clientDaemonLabel, err, strings.TrimSpace(string(out)))
+		_ = exec.Command("launchctl", "kickstart", "-k", "system/"+clientDaemonLabel).Run()
+	}
+	uid, ok := uidDoConsole()
+	if !ok {
+		return // ninguem logado: o LaunchAgent sobe sozinho no proximo login
+	}
+	u := strconv.Itoa(uid)
+	if out, err := exec.Command("launchctl", "asuser", u, "launchctl", "bootstrap", "gui/"+u, plistAgentApp).CombinedOutput(); err != nil {
+		logln("app: bootstrap %s: %v (%s)", clientAgentLabel, err, strings.TrimSpace(string(out)))
+		_ = exec.Command("launchctl", "kickstart", "-k", fmt.Sprintf("gui/%d/%s", uid, clientAgentLabel)).Run()
+	}
+	if reabrirJanela {
+		if usuario, err := exec.Command("id", "-un", u).Output(); err == nil {
+			_ = exec.Command("launchctl", "asuser", u, "sudo", "-u", strings.TrimSpace(string(usuario)),
+				"/usr/bin/open", "-a", appBundle).Run()
+		}
+	}
+}

@@ -15,8 +15,9 @@
 // A assinatura usa a MESMA chave do agente mas outro prefixo ("acessofast-client:v1:"): uma
 // assinatura de release do agente nao vale como release do app, e vice-versa.
 //
-// Instalar = rodar o executavel unico do app com --silent-install, como o instalador de
-// producao faz. Por cima do AcessoFast instalado, o RustDesk para o servico, troca a pasta
+// Instalar e por plataforma (instalaApp): no Windows, rodar o executavel unico do app com
+// --silent-install, como o instalador de producao faz; no Mac, trocar o AcessoFast.app de
+// /Applications pelo do .zip (plat_darwin.go). Por cima do AcessoFast instalado, o RustDesk para o servico, troca a pasta
 // de Program Files e sobe o servico de novo; a config (ID, senha) mora em outra pasta e nao
 // e tocada. Testado em 01/10/2026 no PC do Ryan: ID 307871329 antes e depois, servico de
 // volta em 10s, agente seguiu matriculado.
@@ -28,7 +29,6 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -174,7 +174,7 @@ func aplicaAtualizacaoDoApp(u *updateInfo) {
 	}
 	logln("app %s: assinatura confere, baixando de %s (instalado: %s)", u.Version, u.URL, atual)
 
-	verificado, err := baixaEConfereComo(u, "acessofast-app-"+u.Version+".exe")
+	verificado, err := baixaEConfereComo(u, "acessofast-app-"+u.Version+appPacoteSufixo)
 	if err != nil {
 		logln("app %s falhou no download/hash: %v (tentativa %d/%d)",
 			u.Version, err, appUpdateTries[u.Version], updateMaxTries)
@@ -184,14 +184,10 @@ func aplicaAtualizacaoDoApp(u *updateInfo) {
 	exe, _ := findRustDeskExe()
 	idAntes := rustdeskID
 
-	// --silent-install nao retorna sozinho (o instalador de producao tambem so espera e
-	// confere): dispara, nao espera o processo, e confere o resultado.
-	cmd := exec.Command(verificado, "--silent-install")
-	if err := cmd.Start(); err != nil {
-		logln("app %s: nao consegui iniciar o instalador: %v", u.Version, err)
+	if err := instalaApp(verificado, u.Version); err != nil {
+		logln("app %s: %v (tentativa %d/%d)", u.Version, err, appUpdateTries[u.Version], updateMaxTries)
 		return
 	}
-	go func() { _ = cmd.Wait() }()
 	logln("app %s: instalando por cima de %s", u.Version, atual)
 
 	ok := false
