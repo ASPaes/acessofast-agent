@@ -89,7 +89,7 @@ jobs:
     name: Montar o .pkg
     needs: [app, agente]
     if: ${{ !cancelled() && needs.agente.result == 'success' && (needs.app.result == 'success' || needs.app.result == 'skipped') }}
-    runs-on: macos-15
+    runs-on: macos-15-intel # a fila de Apple Silicon do GitHub falha por falta de maquina; este passo nao depende do processador
     steps:
       - name: Checkout
         uses: actions/checkout@v4

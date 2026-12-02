@@ -43,7 +43,7 @@ permissions:
 jobs:
   build:
     name: Universal (arm64 + Intel)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
 
     # CGO DESLIGADO NO JOB INTEIRO, e nao so nos passos de build.
     #
