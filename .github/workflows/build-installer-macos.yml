@@ -83,7 +83,7 @@ jobs:
     name: Montar o .pkg
     needs: [app, agente]
     if: ${{ !cancelled() && needs.agente.result == 'success' && (needs.app.result == 'success' || needs.app.result == 'skipped') }}
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4

@@ -104,8 +104,8 @@ jobs:
 
       - id: matriz
         run: |
-          # macos-14 e Apple Silicon; macos-15-intel e o Intel.
-          arm='{"target":"aarch64-apple-darwin","os":"macos-14","arch":"arm64","extra":"--screencapturekit"}'
+          # macos-15 e Apple Silicon; macos-15-intel e o Intel. (O macos-14 foi aposentado: "configuration not supported" em 02/12/2026.)
+          arm='{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","extra":"--screencapturekit"}'
           intel='{"target":"x86_64-apple-darwin","os":"macos-15-intel","arch":"x86_64","extra":""}'
           case "${{ inputs.arquiteturas }}" in
             arm64) m="[$arm]" ;;
