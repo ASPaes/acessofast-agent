@@ -73,8 +73,38 @@ env:
   VERSAO: ${{ inputs.versao || '1.1.0' }}
 
 jobs:
+  # Decide se compila o app ou reaproveita os de uma execucao anterior. No push (a branch do Mac
+  # nao tem workflow_dispatch enquanto nao entra na main), installer/macos/app-do-run.txt com o
+  # numero de uma execucao faz reaproveitar os apps dela em vez de compilar de novo (1 h+).
+  prep:
+    name: Decidir
+    runs-on: ubuntu-latest
+    outputs:
+      compilar: ${{ steps.d.outputs.compilar }}
+      run_apps: ${{ steps.d.outputs.run_apps }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: installer/macos
+      - id: d
+        run: |
+          set -euo pipefail
+          RUN="${{ inputs.app_run_id }}"
+          if [ -z "$RUN" ] && [ -f installer/macos/app-do-run.txt ]; then
+            RUN="$(tr -dc '0-9' < installer/macos/app-do-run.txt)"
+          fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            [ -n "$RUN" ] && C=false || C=true
+          else
+            C="${{ inputs.compilar_app }}"
+          fi
+          echo "compilar=$C" >> "$GITHUB_OUTPUT"
+          echo "run_apps=$RUN" >> "$GITHUB_OUTPUT"
+          echo "::notice::compilar o app: $C${RUN:+ (senao, apps do run $RUN)}"
+
   app:
-    if: github.event_name == 'push' || inputs.compilar_app
+    needs: prep
+    if: needs.prep.outputs.compilar == 'true'
     uses: ./.github/workflows/build-app-macos.yml
     with:
       ref: ${{ inputs.ref_app || 'feat/macos' }}
@@ -87,7 +117,7 @@ jobs:
 
   montar:
     name: Montar o .pkg
-    needs: [app, agente]
+    needs: [prep, app, agente]
     if: ${{ !cancelled() && needs.agente.result == 'success' && (needs.app.result == 'success' || needs.app.result == 'skipped') }}
     runs-on: macos-15-intel # a fila de Apple Silicon do GitHub falha por falta de maquina; este passo nao depende do processador
     steps:
@@ -122,7 +152,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          RUN="${{ inputs.app_run_id }}"
+          RUN="${{ needs.prep.outputs.run_apps }}"
           if [ -d app ]; then
             echo "::notice::app compilado nesta execucao"
           else
@@ -138,12 +168,60 @@ jobs:
             gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --dir app
           fi
           z="$(find app -name "AcessoFast-*-macos.zip" | head -1)"
-          if [ -z "$z" ]; then
-            echo "::error::faltou o app universal (o build do app precisa ser 'ambos')."
-            exit 1
+          if [ -n "$z" ]; then
+            mkdir -p app-universal
+            ditto -x -k "$z" app-universal
+            echo "JUNTAR=nao" >> "$GITHUB_ENV"
+          else
+            # Execucao em que a juncao nao chegou a sair: junta aqui, com os dois apps dela.
+            for arq in arm64 x86_64; do
+              za="$(find app -name "AcessoFast-*-$arq.zip" | head -1)"
+              [ -n "$za" ] || { echo "::error::nem o app universal nem o de $arq neste run."; exit 1; }
+              mkdir -p "app-$arq" && ditto -x -k "$za" "app-$arq"
+            done
+            echo "JUNTAR=sim" >> "$GITHUB_ENV"
+            echo "::notice::juntando os dois apps aqui (o run $RUN nao tem o universal)"
           fi
-          mkdir -p app-universal
-          ditto -x -k "$z" app-universal
+
+      - name: Checkout do app (scripts/macos.sh), para juntar
+        if: env.JUNTAR == 'sim'
+        uses: actions/checkout@v4
+        with:
+          repository: ASPaes/acessofast-desktop
+          ref: ${{ inputs.ref_app || 'feat/macos' }}
+          ssh-key: ${{ secrets.DESKTOP_DEPLOY_KEY }}
+          path: desktop
+
+      # Mesmos passos do job "Universal e assinatura" do build-app-macos.yml.
+      - name: Juntar e assinar com o certificado do AcessoFast
+        if: env.JUNTAR == 'sim'
+        env:
+          P12_BASE64: ${{ secrets.MACOS_APP_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_APP_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APPNAME=AcessoFast bash desktop/scripts/macos.sh universal app-arm64/AcessoFast.app app-x86_64/AcessoFast.app AcessoFast.app
+          [ -n "${P12_BASE64:-}" ] || { echo "::error::segredo MACOS_APP_P12 ausente"; exit 1; }
+          KC="$RUNNER_TEMP/af-assinatura.keychain-db"
+          KCPW="$(uuidgen)"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          echo "$P12_BASE64" | base64 -d > "$RUNNER_TEMP/af.p12"
+          security import "$RUNNER_TEMP/af.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/af.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security find-certificate -c AcessoFast -p "$KC" > "$RUNNER_TEMP/af.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/af.pem"
+          ID="$(security find-certificate -c AcessoFast -Z "$KC" | awk '/SHA-1/{print $3; exit}')"
+          echo "::notice::assinando com o certificado AcessoFast (SHA-1 $ID)"
+          APPNAME=AcessoFast bash desktop/scripts/macos.sh assinar AcessoFast.app "$ID"
+          mkdir -p app-universal && mv AcessoFast.app app-universal/
+
+      - name: Versao do app
+        run: |
+          set -euo pipefail
           v="$(cat app-universal/AcessoFast.app/Contents/MacOS/acessofast-versao.txt)"
           echo "app universal: $v"
           echo "VERSAO_APP=$v" >> "$GITHUB_ENV"
