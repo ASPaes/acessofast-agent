@@ -1,0 +1,379 @@
+// Testes da interpretacao da saida do macOS. Sem build tag, pelo mesmo motivo do
+// saida_macos.go: rodam em qualquer maquina, inclusive no CI do Windows. E o unico
+// jeito de o lado Mac ter rede de protecao antes de existir um Mac no processo.
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+// A saida real do lsof -Fn: uma letra por linha. A linha 'p' e o pid, as 'n' sao os
+// enderecos. Este caso junta tudo o que uma maquina em atendimento mostra: o vinculo
+// ocioso com o rendezvous, o socket do relay e um acesso direto.
+func TestContaSocketsSessaoSeparaSessaoDeRendezvous(t *testing.T) {
+	saida := "p512\n" +
+		"n192.168.0.5:52200->203.0.113.9:21116\n" + // rendezvous: NAO e sessao
+		"n192.168.0.5:52201->203.0.113.9:21115\n" + // teste de NAT: NAO e sessao
+		"n192.168.0.5:52341->203.0.113.9:21117\n" + // relay: E sessao
+		"n192.168.0.5:52999->198.51.100.7:41234\n" // acesso direto: E sessao
+
+	if got := contaSocketsSessao(saida); got != 2 {
+		t.Errorf("contaSocketsSessao = %d, esperava 2 (relay + direto)", got)
+	}
+}
+
+// Maquina ligada e ociosa: so o vinculo com o servidor. Tem que dar ZERO — se desse
+// 1, nenhuma sessao fantasma seria detectada, que e o bug que este mecanismo existe
+// pra fechar.
+func TestContaSocketsSessaoMaquinaOciosaDaZero(t *testing.T) {
+	saida := "p512\nn192.168.0.5:52200->203.0.113.9:21116\n"
+	if got := contaSocketsSessao(saida); got != 0 {
+		t.Errorf("maquina ociosa deu %d socket(s) de sessao, esperava 0", got)
+	}
+}
+
+// IPv6 vem entre colchetes e cheio de dois-pontos. Ler a porta do primeiro ":" daria
+// lixo e a sessao v6 legitima sumiria — falso positivo de fantasma, que ENCERRA a
+// sessao de quem esta trabalhando.
+func TestContaSocketsSessaoEntendeIPv6(t *testing.T) {
+	casos := []struct {
+		nome     string
+		linha    string
+		esperado int
+	}{
+		{"v6 no relay", "n[2804:14d::1]:52341->[2001:db8::1]:21117", 1},
+		{"v6 no rendezvous", "n[2804:14d::1]:52200->[2001:db8::1]:21116", 0},
+	}
+	for _, c := range casos {
+		if got := contaSocketsSessao(c.linha + "\n"); got != c.esperado {
+			t.Errorf("%s: contaSocketsSessao = %d, esperava %d", c.nome, got, c.esperado)
+		}
+	}
+}
+
+// Nada que nao seja um socket conectado pode contar como sessao.
+func TestContaSocketsSessaoIgnoraOQueNaoEConexao(t *testing.T) {
+	casos := []struct {
+		nome  string
+		saida string
+	}{
+		{"saida vazia", ""},
+		{"so o pid", "p512\n"},
+		{"socket em escuta (sem ->)", "p512\nn*:21118\n"},
+		{"linha de campo desconhecido", "p512\nX qualquer coisa nova\n"},
+		{"porta ilegivel", "p512\nn192.168.0.5:52341->203.0.113.9:abc\n"},
+		{"lixo", "p512\nnisto nao e endereco\n"},
+	}
+	for _, c := range casos {
+		if got := contaSocketsSessao(c.saida); got != 0 {
+			t.Errorf("%s: contaSocketsSessao = %d, esperava 0", c.nome, got)
+		}
+	}
+}
+
+// O horario de inicio do processo do cliente e o que distingue "o cliente reiniciou e
+// derrubou tudo" de "o log so rotacionou". Ler errado aqui encerra sessao viva.
+func TestParseLstart(t *testing.T) {
+	loc := time.FixedZone("BRT", -3*60*60)
+
+	t.Run("formato do ps", func(t *testing.T) {
+		got, ok := parseLstart("Wed Aug 20 08:14:33 2026", loc)
+		if !ok {
+			t.Fatal("nao interpretou a saida normal do ps")
+		}
+		want := time.Date(2026, time.August, 20, 8, 14, 33, 0, loc)
+		if !got.Equal(want) {
+			t.Errorf("parseLstart = %s, esperava %s", got, want)
+		}
+	})
+
+	// Dia menor que 10 sai com espaco DUPLO ("Aug  5"), que e o formato do ps e nao
+	// um erro de copia. Sem normalizar o espaco, todo dia 1 a 9 do mes falharia.
+	t.Run("dia de um digito vem com espaco duplo", func(t *testing.T) {
+		got, ok := parseLstart("Sat Aug  5 23:04:00 2028", loc)
+		if !ok {
+			t.Fatal("nao interpretou dia de um digito")
+		}
+		if got.Day() != 5 || got.Month() != time.August {
+			t.Errorf("parseLstart = %s, esperava 5 de agosto", got)
+		}
+	})
+
+	t.Run("quebra de linha do ps nao atrapalha", func(t *testing.T) {
+		if _, ok := parseLstart("Wed Aug 20 08:14:33 2026\n", loc); !ok {
+			t.Error("saida com \\n devia ser aceita")
+		}
+	})
+
+	// Na duvida, false: quem nao sabe nao age.
+	t.Run("saida ilegivel devolve false", func(t *testing.T) {
+		for _, s := range []string{"", "   ", "sei la", "20/08/2026 08:14:33"} {
+			if _, ok := parseLstart(s, loc); ok {
+				t.Errorf("parseLstart(%q) devia falhar, mas aceitou", s)
+			}
+		}
+	})
+}
+
+// PROVA DE CAMPO (20/08/2026): num MacBook em pt-BR, `ps -o lstart=` respondeu
+//
+//	qui 20 ago 17:40:23 2026
+//
+// com nomes em portugues e o dia ANTES do mes. Este teste fixa que o parser rejeita
+// isso — de proposito. A solucao nao e ensinar idiomas ao parser (seriam todos os do
+// mundo, e o formato tambem muda de ordem); e rodar o ps com LC_ALL=C, o que
+// clientProcStartTime faz.
+//
+// Se alguem um dia remover aquele LC_ALL=C achando que e enfeite, o agente para de
+// enxergar o restart do cliente em toda maquina que nao esteja em ingles — ou seja,
+// em praticamente todo cliente nosso — e a sessao fica presa como fantasma. Este
+// teste e o bilhete explicando isso.
+func TestParseLstartRejeitaSaidaLocalizada(t *testing.T) {
+	localizadas := []string{
+		"qui 20 ago 17:40:23 2026", // pt-BR, visto em campo
+		"jue 20 ago 17:40:23 2026", // es
+		"gio 20 ago 17:40:23 2026", // it
+	}
+	for _, s := range localizadas {
+		if _, ok := parseLstart(s, time.UTC); ok {
+			t.Errorf("parseLstart(%q) aceitou saida localizada — o parser assume LC_ALL=C", s)
+		}
+	}
+
+	// E a mesma máquina, com LC_ALL=C, responderia assim — que tem que passar.
+	if _, ok := parseLstart("Thu Aug 20 17:40:23 2026", time.UTC); !ok {
+		t.Error("parseLstart recusou a saida em C locale, que e a que o agente forca")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// DAQUI PRA BAIXO, SAIDA REAL. Coleta de 01/09/2026 num MacBook Pro (macOS 26.5.2,
+// arm64) com o cliente branded instalado e uma sessao de verdade aberta a partir do
+// Windows. Ate aqui os testes usavam saida que EU inventei; estes usam a que a
+// maquina respondeu.
+// ---------------------------------------------------------------------------
+
+// O cliente se divide em dois processos e so um segura o socket da sessao. Vigiar o
+// errado daria "sem socket" com sessao viva — e o agente encerraria a sessao de quem
+// esta trabalhando, achando que era fantasma.
+func TestPidDoServidorIgnoraOCm(t *testing.T) {
+	const exe = "/Applications/AcessoFast.app/Contents/MacOS/AcessoFast"
+	saida := "  38229 " + exe + "\n" +
+		"  38975 " + exe + " --cm\n"
+
+	got, ok := pidDoServidor(saida, exe)
+	if !ok {
+		t.Fatal("nao achou o processo do servidor")
+	}
+	if got != 38229 {
+		t.Errorf("pidDoServidor = %d, esperava 38229 (o --cm e 38975 e nao vale)", got)
+	}
+}
+
+func TestPidDoServidorSemCliente(t *testing.T) {
+	const exe = "/Applications/AcessoFast.app/Contents/MacOS/AcessoFast"
+	casos := map[string]string{
+		"nenhum processo":      "",
+		"so o cm":              "  38975 " + exe + " --cm\n",
+		"outro app parecido":   "  4242 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n",
+		"linha sem pid valido": "  abc " + exe + "\n",
+	}
+	for nome, saida := range casos {
+		if _, ok := pidDoServidor(saida, exe); ok {
+			t.Errorf("%s: devia dar false", nome)
+		}
+	}
+}
+
+// A sessao real foi DIRETA (as duas maquinas na mesma rede), e o unico socket
+// ESTABLISHED do cliente era o do peer, numa porta efemera:
+//
+//	n192.168.35.145:58697->192.168.35.111:55901
+//
+// Isto derrubou uma suposicao minha: eu esperava ver tambem o vinculo ocioso com o
+// rendezvous, como no Windows. No macOS ele nao aparece como TCP ESTABLISHED — a
+// maquina ociosa simplesmente nao tem socket nenhum.
+//
+// A regra continua valendo sem mudanca (ocioso=0, sessao=1), mas por um caminho
+// diferente do que eu tinha em mente, e este teste fixa o caso real.
+func TestContaSocketsSessaoComSaidaRealDeCampo(t *testing.T) {
+	// Exatamente como o lsof -Fn respondeu, com a linha do descritor no meio.
+	durante := "p38229\nf50\nn192.168.35.145:58697->192.168.35.111:55901\n"
+	if got := contaSocketsSessao(durante); got != 1 {
+		t.Errorf("sessao viva deu %d, esperava 1", got)
+	}
+
+	// Depois de encerrar, o lsof nao devolveu NADA — nem cabecalho.
+	if got := contaSocketsSessao(""); got != 0 {
+		t.Errorf("apos encerrar deu %d, esperava 0", got)
+	}
+}
+
+// O ps daquela maquina, em pt-BR e ja com o LC_ALL=C que o agente forca. Repare no
+// dia de um digito ("Sep  1", espaco duplo) e no ENCHIMENTO de espacos no fim — os
+// dois vieram assim do sistema, e os dois quebrariam um parser ingenuo.
+func TestParseLstartComSaidaRealDeCampo(t *testing.T) {
+	got, ok := parseLstart("Tue Sep  1 09:54:38 2026    ", time.UTC)
+	if !ok {
+		t.Fatal("nao interpretou a saida real do ps com LC_ALL=C")
+	}
+	want := time.Date(2026, time.September, 1, 9, 54, 38, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Errorf("parseLstart = %s, esperava %s", got, want)
+	}
+
+	// A mesma maquina, sem LC_ALL=C, respondeu assim — e tem que ser recusado.
+	if _, ok := parseLstart("ter  1 set 09:54:38 2026    ", time.UTC); ok {
+		t.Error("aceitou a saida em portugues; o agente depende do LC_ALL=C")
+	}
+}
+
+// A COLETA DE 01/09 COM O .pkg INSTALADO mostrou o que a anterior nao podia mostrar:
+// iniciado pelo launchd, o servidor roda com --server. A primeira versao desta funcao
+// exigia AUSENCIA de argumento e nao o enxergava — o agente dava "servico fora do ar"
+// e a autocura reiniciava, de 5 em 5 minutos, um cliente que estava vivo.
+func TestPidDoServidorComOClienteInstaladoComoServico(t *testing.T) {
+	const exe = "/Applications/AcessoFast.app/Contents/MacOS/AcessoFast"
+
+	// Saida real da maquina: o servidor na sessao do usuario, e o helper root, que
+	// tem outro caminho de executavel e por isso nem entra na conta.
+	saida := "  45382 " + exe + " --server\n" +
+		"  45384 /Applications/AcessoFast.app/Contents/MacOS/service\n"
+	got, ok := pidDoServidor(saida, exe)
+	if !ok || got != 45382 {
+		t.Errorf("pidDoServidor = %d (ok=%v), esperava 45382", got, ok)
+	}
+
+	// Com os dois presentes, o --server vence o sem-argumento: quando ele existe, e
+	// ele quem segura a sessao.
+	ambos := "  100 " + exe + "\n  200 " + exe + " --server\n  300 " + exe + " --cm\n"
+	got, ok = pidDoServidor(ambos, exe)
+	if !ok || got != 200 {
+		t.Errorf("pidDoServidor = %d (ok=%v), esperava 200 (--server)", got, ok)
+	}
+
+	// So o --cm rodando nao e servidor nenhum.
+	if _, ok := pidDoServidor("  300 "+exe+" --cm\n", exe); ok {
+		t.Error("--cm sozinho nao pode ser tomado por servidor")
+	}
+}
+
+// A caminhada na arvore (descendentesDe) ja tem teste no lado comum; aqui e o parse
+// da saida do ps, que e por onde o mapa chega no macOS.
+func TestParseMapaDePais(t *testing.T) {
+	// Formato de `ps -axo pid=,ppid=`: colunas alinhadas a direita, com folga.
+	saida := "    1     0\n  501     1\n 45382   501\n 45384 45382\n"
+
+	pais := parseMapaDePais(saida)
+	if len(pais) != 4 {
+		t.Fatalf("esperava 4 processos, veio %d: %v", len(pais), pais)
+	}
+	if pais[45384] != 45382 {
+		t.Errorf("pai de 45384 = %d, esperava 45382", pais[45384])
+	}
+
+	// Com esse mapa, a arvore do cliente (raiz 45382) tem que pegar o filho.
+	arvore := descendentesDe(pais, 45382)
+	if !arvore[45382] || !arvore[45384] {
+		t.Errorf("arvore de 45382 incompleta: %v", arvore)
+	}
+	if arvore[501] {
+		t.Error("a arvore subiu para o pai; descendentesDe deve so descer")
+	}
+}
+
+func TestParseMapaDePaisIgnoraLixo(t *testing.T) {
+	saida := "PID PPID\n" + // cabecalho, se alguem tirar o "=" do formato
+		"   abc   1\n" + // pid ilegivel
+		"   0      1\n" + // pid 0 nao existe
+		"   700\n" + // linha incompleta
+		"\n" +
+		"   800   700\n"
+	pais := parseMapaDePais(saida)
+	if len(pais) != 1 || pais[800] != 700 {
+		t.Errorf("esperava so 800->700, veio %v", pais)
+	}
+}
+
+// FRONTEIRA DE CONFIANCA, nao formatacao. A mensagem do aviso vem do SERVIDOR e
+// termina dentro de um script que roda como o usuario logado. Aspa nao escapada
+// fecharia o literal e o resto seria executado — e o AppleScript chama shell.
+func TestCitaAppleScriptNaoDeixaEscaparDoLiteral(t *testing.T) {
+	casos := []struct {
+		nome     string
+		entrada  string
+		esperado string
+	}{
+		{"texto simples", "Atualize o AcessoFast", `"Atualize o AcessoFast"`},
+		{"com aspas", `diga "ola"`, `"diga \"ola\""`},
+		{"com barra invertida", `C:\temp`, `"C:\temp"`},
+		{"quebra de linha", "linha1\nlinha2", `"linha1\nlinha2"`},
+		{"crlf", "a\r\nb", `"a\nb"`},
+		{
+			// A tentativa de injecao: fechar o literal e emendar codigo.
+			"injecao de AppleScript",
+			`x" & (do shell script "id") & "`,
+			`"x\" & (do shell script \"id\") & \""`,
+		},
+	}
+	for _, c := range casos {
+		if got := citaAppleScript(c.entrada); got != c.esperado {
+			t.Errorf("%s:\n  citaAppleScript(%q)\n  =      %s\n  espera %s", c.nome, c.entrada, got, c.esperado)
+		}
+	}
+
+	// Invariante que resume tudo: fora das pontas, nao pode existir aspa sem a
+	// barra invertida na frente.
+	// barraInvertida como string crua: escrever '\\' num literal e justamente o que
+	// se erra sem perceber, e este teste existe pra pegar erro de escape.
+	const barraInvertida = `\`
+
+	saida := citaAppleScript(`a"b` + barraInvertida + `"c`)
+	meio := saida[1 : len(saida)-1]
+	for i := 0; i < len(meio); i++ {
+		if meio[i] == '"' && (i == 0 || meio[i-1] != barraInvertida[0]) {
+			t.Fatalf("aspa sem escape na posicao %d de %s", i, saida)
+		}
+	}
+
+}
+
+// A atualizacao do app so pode rodar sem acesso aberto em NENHUM sentido. A janela do app
+// logado fala com o painel por HTTPS: isso nao e acesso e nao pode segurar a atualizacao.
+func TestContaSocketsLsofNoAcessoIgnoraWeb(t *testing.T) {
+	saida := "p700\n" +
+		"n192.168.0.5:52200->203.0.113.9:21116\n" + // rendezvous
+		"n192.168.0.5:52300->104.18.1.1:443\n" + // painel (HTTPS)
+		"n192.168.0.5:52301->140.82.112.3:80\n" // http
+	if got := contaSocketsLsof(saida, portaIgnoradaNoAcesso); got != 0 {
+		t.Errorf("sem acesso: contaSocketsLsof = %d, esperava 0", got)
+	}
+	saida += "n192.168.0.5:52341->203.0.113.9:21117\n" // relay: acesso aberto
+	if got := contaSocketsLsof(saida, portaIgnoradaNoAcesso); got != 1 {
+		t.Errorf("com acesso pelo relay: contaSocketsLsof = %d, esperava 1", got)
+	}
+	// O watchdog de sessao NAO ignora 443 (porta efemera de peer pode cair em qualquer
+	// numero, e a regra dele so tira o rendezvous).
+	if got := contaSocketsSessao(saida); got != 3 {
+		t.Errorf("contaSocketsSessao = %d, esperava 3", got)
+	}
+}
+
+// ps -axo pid=,comm= no macOS: o comm vem com o caminho inteiro do executavel, com espaco
+// no meio quando o caminho tem espaco.
+func TestPidsPorNomeDaSaida(t *testing.T) {
+	saida := "  1 /sbin/launchd\n" +
+		"  512 /Applications/AcessoFast.app/Contents/MacOS/AcessoFast\n" +
+		"  513 /Applications/AcessoFast.app/Contents/MacOS/service\n" +
+		" 9001 /Library/Application Support/AcessoFast/acessofast-agent\n" +
+		"  777 /Applications/AcessoFast.app/Contents/MacOS/AcessoFast\n" +
+		"lixo\n"
+	got := pidsPorNomeDaSaida(saida, "AcessoFast")
+	if len(got) != 2 || !got[512] || !got[777] {
+		t.Errorf("pidsPorNomeDaSaida = %v, esperava {512, 777}", got)
+	}
+	if got := pidsPorNomeDaSaida(saida, "acessofast-agent"); len(got) != 1 || !got[9001] {
+		t.Errorf("caminho com espaco: %v, esperava {9001}", got)
+	}
+}

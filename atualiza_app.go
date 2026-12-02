@@ -143,6 +143,14 @@ func aplicaAtualizacaoDoApp(u *updateInfo) {
 	if u == nil {
 		return
 	}
+	if !appAutoUpdate {
+		// macOS: ver appAutoUpdate em plat_darwin.go. Loga uma vez por versao oferecida.
+		if appUpdateTries[u.Version] == 0 {
+			logln("app %s: oferecido, mas este sistema ainda nao instala o app pelo agente (ignorado)", u.Version)
+			appUpdateTries[u.Version] = updateMaxTries
+		}
+		return
+	}
 	atual := versaoDoApp()
 	if motivo := motivoPularApp(u, atual, appUpdateAplicado, appUpdateTries[u.Version]); motivo != "" {
 		return

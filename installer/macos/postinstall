@@ -1,0 +1,176 @@
+#!/bin/sh
+# AcessoFast — pos-instalacao do .pkg (macOS).
+#
+# O .pkg ja copiou os arquivos. Aqui a gente ajusta dono/permissao e SOBE os
+# servicos, para a maquina ficar utilizavel sem reiniciar e sem ninguem clicar em
+# mais nada.
+#
+# Tudo roda como root, que e o ponto: o fluxo do proprio RustDesk para instalar o
+# servico abre uma janela pedindo senha de administrador. Aqui isso nao existe — o
+# que tambem e o que torna possivel deploy em massa, sem ninguem na frente da maquina.
+#
+# A saida deste script vai para /var/log/install.log, junto com o resto da instalacao.
+#
+# ATENCAO: este script PRECISA terminar com exit 0. Qualquer codigo diferente faz o
+# Instalador do macOS declarar a instalacao como falha para o usuario, mesmo com tudo
+# no lugar. Por isso os passos tolerantes usam "|| true" e o final e explicito.
+
+set -u
+
+BASE="/Library/Application Support/AcessoFast"
+AGENTE="$BASE/acessofast-agent"
+# Quem esta na frente do Mac (0 = ninguem logado na interface grafica).
+UID_CONSOLE="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
+
+echo "AcessoFast: pos-instalacao iniciada"
+
+# ---------------------------------------------------------------------------
+# 0. O app certo para este processador
+# ---------------------------------------------------------------------------
+# O .pkg leva DUAS copias do app, uma para Apple Silicon e outra para Intel, numa pasta de
+# passagem; aqui fica a do processador desta maquina, em /Applications, e a pasta some. Um
+# .pkg so para qualquer Mac, como o AcessoFastSetup.exe e um so para qualquer Windows.
+#
+# hw.optional.arm64 vale 1 em Apple Silicon mesmo quando o instalador roda sob o Rosetta
+# (uname -m mentiria nesse caso).
+PACOTE="/Library/Application Support/AcessoFast-pacote"
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+	ARQ=arm64
+else
+	ARQ=x86_64
+fi
+if [ -d "$PACOTE/$ARQ/AcessoFast.app" ]; then
+	rm -rf /Applications/AcessoFast.app
+	# ditto, e nao cp: preserva os links simbolicos dos frameworks e a assinatura do bundle.
+	ditto "$PACOTE/$ARQ/AcessoFast.app" /Applications/AcessoFast.app
+	chown -R root:wheel /Applications/AcessoFast.app
+	echo "AcessoFast: app instalado ($ARQ)"
+else
+	echo "AcessoFast: ERRO — o pacote nao trouxe o app para $ARQ"
+fi
+rm -rf "$PACOTE"
+# O app veio da internet dentro do .pkg; sem a marca de quarentena o Mac nao pergunta de novo
+# na primeira abertura (o .pkg ja foi liberado por quem instalou).
+xattr -dr com.apple.quarantine /Applications/AcessoFast.app 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# 1. Diretorio de dados do agente
+# ---------------------------------------------------------------------------
+# 0700 e root nao e exagero: e aqui que ficam o agent.token e a senha pendente. O
+# token e uma CREDENCIAL — quem o le forja eventos de sessao daquela maquina e
+# corrompe o faturamento. /Library/Application Support e legivel por qualquer usuario
+# por padrao, entao trancar e obrigatorio. Mesmo motivo do icacls no Windows.
+mkdir -p "$BASE"
+chown root:wheel "$BASE"
+chmod 700 "$BASE"
+
+if [ -f "$AGENTE" ]; then
+	chown root:wheel "$AGENTE"
+	chmod 755 "$AGENTE"
+else
+	echo "AcessoFast: ERRO — $AGENTE nao foi instalado"
+fi
+if [ -f "$BASE/desinstalar.sh" ]; then
+	chown root:wheel "$BASE/desinstalar.sh"
+	chmod 700 "$BASE/desinstalar.sh"
+fi
+
+# Pasta da logo da empresa (marca.go): o agente grava, o app (rodando como o usuario) le. Fica
+# FORA da pasta do agente, que e trancada. O agente cria sozinho; aqui so adianta.
+mkdir -p "/Library/Application Support/AcessoFast-marca"
+chown root:wheel "/Library/Application Support/AcessoFast-marca"
+chmod 755 "/Library/Application Support/AcessoFast-marca"
+
+# ---------------------------------------------------------------------------
+# 2. Servicos do sistema (root)
+# ---------------------------------------------------------------------------
+# bootout antes de bootstrap: numa REINSTALACAO o servico ja esta carregado, e
+# bootstrap sobre um label existente falha. Descarregar antes torna o script
+# idempotente — pode rodar quantas vezes for.
+#
+# O fallback para "load -w" cobre macOS antigo, onde bootstrap/bootout nao existem.
+for LABEL in br.com.acessofast.agent com.carriez.AcessoFast_service; do
+	PLIST="/Library/LaunchDaemons/$LABEL.plist"
+	if [ ! -f "$PLIST" ]; then
+		echo "AcessoFast: ERRO — $PLIST ausente"
+		continue
+	fi
+	chown root:wheel "$PLIST"
+	chmod 644 "$PLIST"
+	launchctl bootout "system/$LABEL" 2>/dev/null || true
+	if launchctl bootstrap system "$PLIST" 2>/dev/null; then
+		echo "AcessoFast: $LABEL carregado"
+	elif launchctl load -w "$PLIST" 2>/dev/null; then
+		echo "AcessoFast: $LABEL carregado (load -w)"
+	else
+		echo "AcessoFast: AVISO — nao consegui carregar $LABEL"
+	fi
+done
+
+# ---------------------------------------------------------------------------
+# 3. Servico do cliente na sessao grafica
+# ---------------------------------------------------------------------------
+# E ESTE que recebe as sessoes (confirmado em campo, 01/09). Um LaunchAgent nao vive
+# no dominio "system": ele pertence a sessao do usuario, e o alvo e gui/<uid>.
+#
+# O dono de /dev/console e quem esta na frente da maquina. Se ninguem estiver logado
+# (instalacao remota, maquina na tela de login), nao ha sessao grafica onde carregar —
+# e tudo bem: o launchd sobe o agente sozinho no proximo login, por causa do
+# RunAtLoad do plist.
+AGENT_PLIST="/Library/LaunchAgents/com.carriez.AcessoFast_server.plist"
+if [ -f "$AGENT_PLIST" ]; then
+	chown root:wheel "$AGENT_PLIST"
+	chmod 644 "$AGENT_PLIST"
+	UID_CONSOLE="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
+	if [ "$UID_CONSOLE" != "0" ]; then
+		# asuser: o bootstrap tem de rodar DENTRO da sessao do usuario. Pedido direto pelo
+		# root o launchd recusa — provado em campo em 23/09/2026, quando o .pkg instalou
+		# tudo no lugar e o servico do cliente nao subiu. O MESMO comando, rodado pelo
+		# proprio usuario, sai 0. E o asuser que da esse contexto, e e o que ja usamos pra
+		# mostrar o aviso na tela (entregaAviso, em plat_darwin.go).
+		launchctl asuser "$UID_CONSOLE" launchctl bootout "gui/$UID_CONSOLE/com.carriez.AcessoFast_server" 2>/dev/null || true
+		if ERRO="$(launchctl asuser "$UID_CONSOLE" launchctl bootstrap "gui/$UID_CONSOLE" "$AGENT_PLIST" 2>&1)"; then
+			echo "AcessoFast: servico do cliente carregado na sessao do uid $UID_CONSOLE"
+		else
+			# A mensagem do launchctl vai pro install.log em vez do lixo: o 2>/dev/null que
+			# estava aqui escondeu a causa e custou um dia de diagnostico.
+			echo "AcessoFast: AVISO — bootstrap via asuser falhou: ${ERRO:-sem mensagem}"
+			if ERRO2="$(launchctl bootstrap "gui/$UID_CONSOLE" "$AGENT_PLIST" 2>&1)"; then
+				echo "AcessoFast: servico do cliente carregado (bootstrap direto)"
+			else
+				echo "AcessoFast: AVISO — nao consegui carregar o servico do cliente: ${ERRO2:-sem mensagem}"
+			fi
+		fi
+	else
+		echo "AcessoFast: ninguem logado na interface — o servico do cliente sobe no proximo login"
+	fi
+else
+	echo "AcessoFast: ERRO — $AGENT_PLIST ausente"
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Abrir o app para quem esta na frente do Mac
+# ---------------------------------------------------------------------------
+# Como o instalador do Windows faz no fim: a pessoa ve o ID e, no Mac, o cartao do que falta
+# liberar nos Ajustes (Gravacao de Tela, Acessibilidade). Como o USUARIO, nunca como root.
+if [ "$UID_CONSOLE" != "0" ]; then
+	USUARIO="$(id -un "$UID_CONSOLE" 2>/dev/null || true)"
+	if [ -n "$USUARIO" ]; then
+		launchctl asuser "$UID_CONSOLE" sudo -u "$USUARIO" /usr/bin/open -a /Applications/AcessoFast.app 2>/dev/null 			&& echo "AcessoFast: app aberto para $USUARIO" || true
+	fi
+fi
+
+# ---------------------------------------------------------------------------
+# 5. O que NAO fazemos aqui
+# ---------------------------------------------------------------------------
+# Nao ha matricula, nem codigo da empresa. Igual ao instalador generico do Windows:
+# o agente sobe SEM token, entra em modo matricula e espera ser adotado pelo ID que o
+# cliente mostra na tela. Nenhum segredo por maquina, e o mesmo .pkg serve para
+# qualquer cliente.
+#
+# Tambem nao pedimos as permissoes de Gravacao de Tela e Acessibilidade: no macOS
+# elas NAO podem ser concedidas por instalador nenhum. Quem instala precisa liga-las
+# a mao nos Ajustes do Sistema — ou receber um perfil PPPC via MDM.
+
+echo "AcessoFast: pos-instalacao concluida"
+exit 0

@@ -1,72 +1,100 @@
 name: Build AcessoFast Installer (macOS)
-run-name: "Instalador macOS — ${{ inputs.versao }}"
+run-name: "Instalador macOS — ${{ inputs.versao || '1.0.0' }}"
 
 # Monta o AcessoFast.pkg: o equivalente do AcessoFastSetup.exe para Mac.
 #
-# Junta as mesmas tres pecas do instalador Windows — o SCRIPT (aqui, installer/macos/,
-# versionado), o AGENTE (build-agent-macos.yml, chamado por este workflow) e o CLIENTE
-# branded (artifact do build-client-macos.yml) — e faz o que o Inno Setup faz la:
-# copia os arquivos e deixa os servicos rodando.
+# Junta as mesmas pecas do instalador do Windows:
+#   - o APP NOVO (artifact do build-app-macos.yml), uma copia para Apple Silicon e outra para
+#     Intel — o postinstall deixa so a do processador da maquina;
+#   - o AGENTE (build-agent-macos.yml, chamado aqui: o mesmo binario que um release levaria);
+#   - os SCRIPTS e os tres servicos do launchd (installer/macos/, versionados).
 #
-# O QUE MUDA EM RELACAO AO WINDOWS, e por que:
+# Como o instalador generico do Windows: nao pede codigo da empresa. O agente sobe sem token,
+# entra em modo matricula e o computador e adotado pelo ID, como no Windows.
 #
-#   - Nao ha assistente e nao ha pergunta. Igual ao instalador GENERICO do Windows
-#     (fluxo B): sem codigo da empresa, sem --enroll. O agente sobe sem token, entra
-#     em modo matricula e espera ser adotado pelo ID que aparece na tela do cliente.
-#     O mesmo .pkg serve para qualquer cliente.
+# ASSINATURA: sem o certificado Developer ID Installer o .pkg sai sem assinatura da Apple. Ele
+# instala normalmente, mas na primeira vez o Mac recusa abrir o arquivo baixado: Ajustes do
+# Sistema > Privacidade e Seguranca > "Abrir Mesmo Assim" (ou botao direito > Abrir). Com o
+# certificado no segredo MACOS_INSTALLER_P12, este workflow assina sozinho.
 #
-#   - O servico do cliente e instalado POR NOS, escrevendo os plists direto. O fluxo
-#     do proprio RustDesk abre uma janela pedindo senha de administrador; num .pkg,
-#     que ja roda como root, isso e desnecessario — e em deploy em massa seria
-#     impeditivo.
+# PUBLICAR: com "publicar" marcado, o .pkg vira o release macos-<versao> (pre-release, sem
+# virar "latest", que e o ponteiro do instalador do Windows usado pelo site e pelo painel).
 #
-#   - O agente vem do build-agent-macos.yml chamado aqui, e nao compilado neste
-#     workflow. Instalador que compila o proprio agente entrega um binario e o
-#     auto-update entrega outro; mais cedo ou mais tarde eles divergem.
-#
-# ASSINATURA: sem o certificado Developer ID Installer, o .pkg sai NAO assinado e o
-# Gatekeeper recusa na maquina de quem baixa. Serve para nosso teste, nao para
-# cliente. Com o certificado presente, ele e assinado aqui; a notarizacao entra junto
-# quando a conta Apple existir.
+# UMA EXECUCAO FAZ TUDO: compila o app (build-app-macos.yml) e o agente (build-agent-macos.yml)
+# e monta o .pkg. Desmarcar "compilar_app" reaproveita o app de um build anterior (mais rapido).
+# O push na branch feat/macos-pronto dispara com os valores padrao: e por ela que o Mac anda
+# enquanto nao entra na main (workflow_dispatch so aparece para arquivo que esta na main).
 
 on:
   workflow_dispatch:
     inputs:
       versao:
-        description: "Versao do instalador (ex: 1.0.0)"
+        description: "Versao do instalador do Mac (ex: 1.0.0)"
         required: true
         default: "1.0.0"
         type: string
-      client_run_id:
-        description: "Run id do build-client-macos.yml. Vazio = ultimo bem-sucedido."
+      app_run_id:
+        description: "Run id do build-app-macos.yml. Vazio = ultimo bem-sucedido."
         required: false
         default: ""
         type: string
+      publicar:
+        description: "Publicar como release macos-<versao> (link de download fixo)"
+        required: true
+        default: true
+        type: boolean
+      compilar_app:
+        description: "Compilar o app agora (desmarcado = usa app_run_id ou o ultimo build)"
+        required: true
+        default: true
+        type: boolean
+      ref_app:
+        description: "Branch ou commit do acessofast-desktop (quando compila o app)"
+        required: false
+        default: "feat/macos"
+        type: string
+  push:
+    branches: [feat/macos-pronto]
+    paths:
+      - "installer/macos/**"
+      - ".github/workflows/build-installer-macos.yml"
+      - ".github/workflows/build-app-macos.yml"
 
 permissions:
-  contents: read
-  actions: read # necessario pro gh run download buscar o artifact do cliente
+  contents: write # o release, quando "publicar" esta marcado
+  actions: read # o gh run download buscar o artifact do app
+
+env:
+  VERSAO: ${{ inputs.versao || '1.0.0' }}
 
 jobs:
-  # O agente sai daqui — mesmo binario que o auto-update entregaria.
+  app:
+    if: github.event_name == 'push' || inputs.compilar_app
+    uses: ./.github/workflows/build-app-macos.yml
+    with:
+      ref: ${{ inputs.ref_app || 'feat/macos' }}
+      arquiteturas: ambos
+    secrets: inherit
+
   agente:
     uses: ./.github/workflows/build-agent-macos.yml
 
   montar:
     name: Montar o .pkg
-    needs: agente
+    needs: [app, agente]
+    if: ${{ !cancelled() && needs.agente.result == 'success' && (needs.app.result == 'success' || needs.app.result == 'skipped') }}
     runs-on: macos-14
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Os plists sao o contrato com o launchd. XML quebrado so apareceria na maquina
-      # do cliente, como servico que nunca sobe — e sem erro visivel no instalador.
-      - name: Validar os plists
+      # Plist quebrado so apareceria na maquina do cliente, como servico que nunca sobe.
+      - name: Validar plists e scripts
         run: |
           set -euo pipefail
-          for f in installer/macos/*.plist; do
-            plutil -lint "$f"
+          for f in installer/macos/*.plist; do plutil -lint "$f"; done
+          for f in installer/macos/preinstall installer/macos/postinstall installer/macos/desinstalar.sh; do
+            tr -d '\r' < "$f" | sh -n && echo "sintaxe ok: $f"
           done
 
       - name: Baixar o agente (do job acima)
@@ -75,85 +103,132 @@ jobs:
           name: acessofast-agent-macos-universal
           path: payload-agente
 
-      # O cliente so existe como artifact (30 dias de retencao). Expirou -> rodar o
-      # build-client-macos antes; a mensagem diz isso em vez de deixar o erro cru.
-      - name: Baixar o cliente branded
+      - name: Baixar o app compilado nesta execucao
+        if: needs.app.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: acessofast-app-macos-*
+          path: app
+
+      # O app so existe como artifact (30 dias). Expirou -> compilar de novo (compilar_app).
+      - name: Preparar o app (Apple Silicon e Intel)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          RUN="${{ inputs.client_run_id }}"
-          if [ -z "$RUN" ]; then
-            RUN="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-client-macos.yml \
-                   --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          RUN="${{ inputs.app_run_id }}"
+          if [ -d app ]; then
+            echo "::notice::app compilado nesta execucao"
+          else
+            if [ -z "$RUN" ]; then
+              RUN="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-app-macos.yml \
+                     --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+            fi
+            if [ -z "$RUN" ] || [ "$RUN" = "null" ]; then
+              echo "::error::Nenhum build-app-macos.yml bem-sucedido. Marque compilar_app."
+              exit 1
+            fi
+            echo "::notice::app vem do run $RUN"
+            gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --dir app
           fi
-          if [ -z "$RUN" ] || [ "$RUN" = "null" ]; then
-            echo "::error::Nenhum build-client-macos.yml bem-sucedido. Rode o Build AcessoFast Client (macOS) primeiro."
-            exit 1
-          fi
-          echo "::notice::cliente vem do run $RUN"
-          gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --dir cliente
-          dmg="$(find cliente -name '*.dmg' | head -1)"
-          if [ -z "$dmg" ]; then
-            echo "::error::Artifact do run $RUN sem .dmg — pode ter expirado (30 dias). Rode o build do cliente de novo."
-            exit 1
-          fi
-          echo "DMG=$dmg" >> "$GITHUB_ENV"
+          for arq in arm64 x86_64; do
+            z="$(find app -name "AcessoFast-*-$arq.zip" | head -1)"
+            if [ -z "$z" ]; then
+              echo "::error::faltou o app para $arq (o build do app precisa ser 'ambos')."
+              exit 1
+            fi
+            mkdir -p "app-$arq"
+            ditto -x -k "$z" "app-$arq"
+            v="$(cat "app-$arq/AcessoFast.app/Contents/MacOS/acessofast-versao.txt")"
+            echo "app $arq: $v"
+            echo "VERSAO_APP_$arq=$v" >> "$GITHUB_ENV"
+          done
 
-      # Monta a arvore exatamente como ela vai ficar no disco do cliente. O pkgbuild
-      # copia isto para a raiz, preservando a estrutura.
+      # A arvore como ela fica no disco do cliente; o pkgbuild copia para a raiz.
       - name: Montar o payload
         run: |
           set -euo pipefail
-          mkdir -p root/Applications
-          mkdir -p "root/Library/Application Support/AcessoFast"
-          mkdir -p root/Library/LaunchDaemons root/Library/LaunchAgents
+          [ "$VERSAO_APP_arm64" = "$VERSAO_APP_x86_64" ] || { echo "::error::os dois apps tem versoes diferentes ($VERSAO_APP_arm64 / $VERSAO_APP_x86_64)"; exit 1; }
+          PAC="root/Library/Application Support/AcessoFast-pacote"
+          BASE="root/Library/Application Support/AcessoFast"
+          mkdir -p "$PAC/arm64" "$PAC/x86_64" "$BASE" root/Library/LaunchDaemons root/Library/LaunchAgents
+          ditto app-arm64/AcessoFast.app "$PAC/arm64/AcessoFast.app"
+          ditto app-x86_64/AcessoFast.app "$PAC/x86_64/AcessoFast.app"
 
-          # O .app vem dentro do .dmg; monta, copia com -R (preservando os links
-          # simbolicos do bundle, que um cp comum destruiria) e desmonta.
-          MNT="$(mktemp -d)"
-          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT"
-          cp -R "$MNT/AcessoFast.app" root/Applications/
-          hdiutil detach "$MNT"
-
-          cp payload-agente/acessofast-agent "root/Library/Application Support/AcessoFast/acessofast-agent"
-          chmod 755 "root/Library/Application Support/AcessoFast/acessofast-agent"
+          cp payload-agente/acessofast-agent "$BASE/acessofast-agent"
+          chmod 755 "$BASE/acessofast-agent"
+          tr -d '\r' < installer/macos/desinstalar.sh > "$BASE/desinstalar.sh"
+          chmod 700 "$BASE/desinstalar.sh"
 
           cp installer/macos/br.com.acessofast.agent.plist        root/Library/LaunchDaemons/
           cp installer/macos/com.carriez.AcessoFast_service.plist root/Library/LaunchDaemons/
           cp installer/macos/com.carriez.AcessoFast_server.plist  root/Library/LaunchAgents/
 
+          # Quebra de linha do Windows no shebang vira "bad interpreter": o .pkg instalaria os
+          # arquivos e nenhum servico subiria.
           mkdir -p scripts
-          # Quebra de linha do Windows no shebang vira "bad interpreter": o .pkg
-          # instalaria os arquivos e NENHUM servico subiria, sem erro visivel para
-          # quem instalou. O tr resolve e nao custa nada.
-          tr -d "\r" < installer/macos/postinstall > scripts/postinstall
-          chmod +x scripts/postinstall
+          for s in preinstall postinstall; do
+            tr -d '\r' < "installer/macos/$s" > "scripts/$s"
+            chmod +x "scripts/$s"
+          done
+          echo "--- arvore:"; find root -maxdepth 5 | sed "s|^root||" | grep -v '\.app/'
 
-          echo "--- arvore que sera instalada:"
-          find root -maxdepth 4 | sed "s|^root||"
-
-      # Guarda: o .app precisa estar assinado (mesmo que ad-hoc) e coerente, senao o
-      # dyld recusa carregar os frameworks embutidos e o app nao abre — foi o que
-      # aconteceu no teste de 27/08.
-      - name: Conferir a assinatura do cliente
+      - name: Conferir os apps
         run: |
           set -euo pipefail
-          codesign --verify --deep --verbose=2 root/Applications/AcessoFast.app 2>&1 | tail -3
-          echo "::notice::$(codesign -dv root/Applications/AcessoFast.app 2>&1 | grep -i 'Identifier\|TeamIdentifier' | tr '\n' ' ')"
+          for arq in arm64 x86_64; do
+            app="root/Library/Application Support/AcessoFast-pacote/$arq/AcessoFast.app"
+            codesign --verify --deep --strict "$app"
+            archs="$(lipo -archs "$app/Contents/MacOS/AcessoFast")"
+            case "$archs" in *"$arq"*) ;; *) echo "::error::$arq: o executavel e $archs"; exit 1 ;; esac
+            [ -f "$app/Contents/Resources/custom_.txt" ] || { echo "::error::$arq sem custom_.txt em Resources"; exit 1; }
+            [ -x "$app/Contents/MacOS/service" ] || { echo "::error::$arq sem o binario service"; exit 1; }
+            echo "ok $arq ($archs)"
+          done
+          lipo -archs "root/Library/Application Support/AcessoFast/acessofast-agent"
 
+      # Os dois apps tem o mesmo identificador de bundle. Sem isto o Installer do Mac
+      # "realoca": acha um AcessoFast.app ja instalado e grava por cima DELE em vez de na pasta
+      # de passagem, e o postinstall nao encontra o que esperava.
       - name: pkgbuild
         run: |
           set -euo pipefail
+          pkgbuild --analyze --root root componentes.plist
+          n="$(plutil -convert json -o - componentes.plist | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+          for i in $(seq 0 $((n-1))); do
+            plutil -replace "$i.BundleIsRelocatable" -bool NO componentes.plist
+          done
+          plutil -p componentes.plist
           pkgbuild \
             --root root \
+            --component-plist componentes.plist \
             --scripts scripts \
             --identifier br.com.acessofast.installer \
-            --version "${{ inputs.versao }}" \
+            --version "${{ env.VERSAO }}" \
             --install-location / \
             componente.pkg
-          productbuild --package componente.pkg "AcessoFast-${{ inputs.versao }}.pkg"
-          ls -la *.pkg
+
+      - name: productbuild (titulo e textos do assistente)
+        run: |
+          set -euo pipefail
+          mkdir -p recursos
+          cp installer/macos/recursos/*.html recursos/
+          {
+            echo '<?xml version="1.0" encoding="utf-8"?>'
+            echo '<installer-gui-script minSpecVersion="2">'
+            echo '  <title>AcessoFast</title>'
+            echo '  <welcome file="bem-vindo.html" mime-type="text/html"/>'
+            echo '  <conclusion file="concluido.html" mime-type="text/html"/>'
+            echo '  <options customize="never" require-scripts="true" hostArchitectures="arm64,x86_64"/>'
+            echo '  <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>'
+            echo '  <choices-outline><line choice="padrao"/></choices-outline>'
+            echo '  <choice id="padrao" title="AcessoFast"><pkg-ref id="br.com.acessofast.installer"/></choice>'
+            echo "  <pkg-ref id=\"br.com.acessofast.installer\" version=\"${{ env.VERSAO }}\" onConclusion=\"none\">componente.pkg</pkg-ref>"
+            echo '</installer-gui-script>'
+          } > distribution.xml
+          cat distribution.xml
+          productbuild --distribution distribution.xml --resources recursos --package-path . AcessoFast.pkg
+          ls -la AcessoFast.pkg
 
       - name: Assinar o instalador
         env:
@@ -162,9 +237,8 @@ jobs:
           SIGN_IDENTITY: ${{ vars.MACOS_INSTALLER_IDENTITY }}
         run: |
           set -euo pipefail
-          PKG="AcessoFast-${{ inputs.versao }}.pkg"
           if [ -z "${P12_BASE64:-}" ]; then
-            echo "::warning::MACOS_INSTALLER_P12 ausente — .pkg NAO assinado. O Gatekeeper recusa na maquina de quem baixa; use so para teste interno."
+            echo "::warning::MACOS_INSTALLER_P12 ausente — .pkg sem assinatura da Apple. Na primeira vez o Mac pede 'Abrir Mesmo Assim' em Privacidade e Seguranca."
             exit 0
           fi
           KEYCHAIN="$RUNNER_TEMP/instalador.keychain-db"
@@ -177,35 +251,59 @@ jobs:
           rm -f "$RUNNER_TEMP/inst.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          IDENT="${SIGN_IDENTITY:-Developer ID Installer}"
-          productsign --sign "$IDENT" "$PKG" "assinado-$PKG"
-          mv "assinado-$PKG" "$PKG"
-          pkgutil --check-signature "$PKG"
+          productsign --sign "${SIGN_IDENTITY:-Developer ID Installer}" AcessoFast.pkg assinado.pkg
+          mv assinado.pkg AcessoFast.pkg
+          pkgutil --check-signature AcessoFast.pkg
+
+      # Conferencia final do que vai para o cliente: o conteudo do .pkg e os scripts.
+      - name: Raio-x do .pkg
+        run: |
+          set -euo pipefail
+          pkgutil --payload-files AcessoFast.pkg | grep -v '\.app/' | head -40
+          rm -rf expandido && pkgutil --expand AcessoFast.pkg expandido
+          ls -la expandido/componente.pkg/Scripts
+          head -c 40 expandido/componente.pkg/Scripts/postinstall | od -c | head -3
+          echo "::notice::AcessoFast.pkg ${{ env.VERSAO }}: app $VERSAO_APP_arm64 (Apple Silicon + Intel), $(du -h AcessoFast.pkg | cut -f1)"
 
       - name: Publicar artefato
         uses: actions/upload-artifact@v4
         with:
           name: acessofast-installer-macos
-          path: AcessoFast-*.pkg
+          path: AcessoFast.pkg
           retention-days: 30
           if-no-files-found: error
+
+      - name: Release macos-${{ env.VERSAO }}
+        if: github.event_name == 'push' || inputs.publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="macos-${{ env.VERSAO }}"
+          printf '%s\n\n%s\n\n%s\n' \
+            "Instalador do AcessoFast para Mac (Apple Silicon e Intel). App ${VERSAO_APP_arm64}, agente do commit ${GITHUB_SHA::7}." \
+            "Sem assinatura da Apple ainda: na primeira vez, Ajustes do Sistema > Privacidade e Seguranca > Abrir Mesmo Assim. Depois de instalar, ligar o AcessoFast em Gravacao de Tela e Acessibilidade (a tela do app mostra o que falta)." \
+            'Desinstalar: sudo "/Library/Application Support/AcessoFast/desinstalar.sh"' > notas.md
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" AcessoFast.pkg --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file notas.md --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" AcessoFast.pkg --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "AcessoFast para Mac ${{ env.VERSAO }}" --notes-file notas.md --prerelease --latest=false
+          fi
+          URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/AcessoFast.pkg"
+          echo "::notice::download: $URL"
+          echo "LINK=$URL" >> "$GITHUB_ENV"
 
       - name: Resumo
         run: |
           {
-            echo "## Instalador macOS ${{ inputs.versao }}"
+            echo "## AcessoFast para Mac ${{ env.VERSAO }}"
             echo
-            echo "Baixe em **Artifacts -> acessofast-installer-macos**."
+            if [ -n "${LINK:-}" ]; then echo "**Download:** $LINK"; echo; fi
+            echo "App ${VERSAO_APP_arm64:-?} (Apple Silicon e Intel) + agente + tres servicos do launchd."
             echo
-            echo "### O que ele faz na maquina"
-            echo
-            echo "- instala o cliente em \`/Applications/AcessoFast.app\`;"
-            echo "- instala o agente em \`/Library/Application Support/AcessoFast/\`, trancado para root;"
-            echo "- carrega tres servicos: o agente, o daemon do cliente e o servico da sessao grafica;"
-            echo "- NAO pede codigo nenhum — a maquina e adotada pelo ID, como no instalador generico do Windows."
-            echo
-            echo "### O que ele NAO faz"
-            echo
-            echo "Nao concede Gravacao de Tela nem Acessibilidade: no macOS nenhum instalador pode."
-            echo "Quem instala liga a mao nos Ajustes do Sistema, ou recebe um perfil PPPC por MDM."
+            echo "- Nao pede codigo: o computador e adotado pelo ID, como no instalador do Windows."
+            echo "- Quem usa o Mac liga Gravacao de Tela e Acessibilidade nos Ajustes (nenhum instalador pode); a tela Inicio do app mostra o que falta."
+            echo "- Desinstalar: \`sudo \"/Library/Application Support/AcessoFast/desinstalar.sh\"\`"
           } >> "$GITHUB_STEP_SUMMARY"
