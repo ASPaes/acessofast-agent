@@ -600,3 +600,12 @@ func instalaApp(pacote, versao string) error {
 	go func() { _ = cmd.Wait() }()
 	return nil
 }
+
+// arquivoDoClienteConfiavel: no Windows continua valendo o que valia antes, o arquivo
+// existir. O filtro por dono existe no Mac (plat_darwin.go). Os globs daqui tambem passam
+// pela pasta Users, entao a mesma pergunta (quem escreveu este log?) vale para o Windows e
+// ficou para uma mexida propria, fora do PR do Mac.
+func arquivoDoClienteConfiavel(caminho string) (os.FileInfo, bool) {
+	fi, err := os.Stat(caminho)
+	return fi, err == nil
+}

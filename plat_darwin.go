@@ -74,6 +74,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -155,7 +156,7 @@ const clientLogPattern = "*_r*.log"
 // /var/root e o home do root: e la que a config cai quando quem roda e o daemon.
 func clientConfigGlobs() []string {
 	var g []string
-	for _, home := range []string{"/var/root", "/Users/*"} {
+	for _, home := range homesConfiaveis() {
 		for _, marca := range []string{"RustDesk", "AcessoFast"} {
 			for _, arq := range []string{marca + ".toml", marca + "2.toml"} {
 				g = append(g, home+"/Library/Preferences/com.carriez."+marca+"/"+arq)
@@ -200,7 +201,7 @@ func clientConfigGlobs() []string {
 // cego, tudo parece funcionar, e nenhuma sessao e faturada.
 func clientServerLogGlobs() []string {
 	var g []string
-	for _, home := range []string{"/var/root", "/Users/*"} {
+	for _, home := range homesConfiaveis() {
 		for _, dir := range []string{"RustDesk", "AcessoFast"} {
 			for _, prefixo := range []string{"AcessoFast", "RustDesk"} {
 				g = append(g, home+"/Library/Logs/"+dir+"/"+prefixo+"_rCURRENT.log")
@@ -208,6 +209,89 @@ func clientServerLogGlobs() []string {
 		}
 	}
 	return g
+}
+
+// homesConfiaveis: as UNICAS pastas de onde o agente le log e config do app — a do root e a
+// de quem esta no console.
+//
+// ISTO E FRONTEIRA DE CONFIANCA. O agente roda como root e o log diz a ele quando uma
+// sessao abre, quando fecha e quem controla. Antes ele varria /Users/* inteiro e ficava com
+// o arquivo de mtime mais novo, seguindo link simbolico e sem olhar o dono: qualquer conta
+// local que criasse e ficasse tocando ~/Library/Logs/RustDesk/AcessoFast_rCURRENT.log
+// cegava o agente (sem cobranca, sem corte do free, sem girar a senha) ou forjava
+// "Connection opened" e "#N peer_id <id>" — sessao falsa, ou auto-adocao da maquina para
+// um controlador escolhido. Quem esta no console e quem recebe a sessao; as outras contas
+// nao tem nada a dizer ao agente.
+//
+// Ninguem no console (tela de login): so a do root.
+func homesConfiaveis() []string {
+	homes := []string{"/var/root"}
+	if uid, ok := uidDoConsole(); ok {
+		if h, ok := homeDoUid(uid); ok {
+			homes = append(homes, h)
+		}
+	}
+	return homes
+}
+
+// cacheHome: o findRustdeskLog roda a cada 3s e o nome do usuario so muda quando muda quem
+// esta no console. O mutex e porque a matricula (waitForRustDeskID) tambem le a config, e
+// nada garante que seja da mesma goroutine.
+var cacheHome struct {
+	sync.Mutex
+	uid  int
+	home string
+}
+
+// homeDoUid: /Users/<nome> do uid, conferido. A pasta tem que ser diretorio de verdade (nao
+// link) e ter o proprio uid como dono: outra conta nao consegue criar pasta com dono
+// alheio, entao o que passa aqui e mesmo a casa de quem esta no console. Home fora de
+// /Users (rede, por exemplo) fica de fora — como ja ficava com o glob /Users/*.
+func homeDoUid(uid int) (string, bool) {
+	cacheHome.Lock()
+	defer cacheHome.Unlock()
+	if cacheHome.home != "" && cacheHome.uid == uid {
+		return cacheHome.home, true
+	}
+	out, err := exec.Command("/usr/bin/id", "-un", strconv.Itoa(uid)).Output()
+	if err != nil {
+		return "", false
+	}
+	nome := strings.TrimSpace(string(out))
+	if nome == "" || strings.ContainsAny(nome, "/\x00") || nome == "." || nome == ".." {
+		return "", false
+	}
+	home := "/Users/" + nome
+	fi, err := os.Lstat(home)
+	if err != nil || !fi.IsDir() {
+		return "", false
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != uid {
+		return "", false
+	}
+	cacheHome.uid, cacheHome.home = uid, home
+	return home, true
+}
+
+// arquivoDoClienteConfiavel: o arquivo (log ou config do app) pode ser lido? Arquivo comum,
+// nunca link simbolico, e com dono root ou quem esta no console. Complementa
+// homesConfiaveis: mesmo dentro de uma pasta confiavel, um link apontaria para onde quisesse.
+func arquivoDoClienteConfiavel(caminho string) (os.FileInfo, bool) {
+	fi, err := os.Lstat(caminho)
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, false
+	}
+	if st.Uid == 0 {
+		return fi, true
+	}
+	if uid, ok := uidDoConsole(); ok && int(st.Uid) == uid {
+		return fi, true
+	}
+	return nil, false
 }
 
 // findRustDeskExe localiza o executavel do cliente branded dentro do bundle .app.
@@ -265,40 +349,56 @@ func hardenDir(dir string) error {
 //
 // e o pgrep so devolve PIDs, sem os argumentos que os distinguem. Pegar o errado daria
 // "sem socket" com sessao viva, e o agente encerraria a sessao de quem esta
-// trabalhando achando que era fantasma. Por isso lemos o ps com os argumentos e a
-// escolha vive em pidDoServidor (saida_macos.go), que tem teste com a saida real.
+// trabalhando achando que era fantasma. Por isso lemos o ps com os argumentos (e o
+// dono, e o horario de inicio) e a escolha vive em escolheServidor (saida_macos.go),
+// que tem teste com a saida real.
 func clientProcPID() (uint32, bool) {
-	out, err := exec.Command("ps", "-axo", "pid=,args=").Output()
-	if err != nil {
-		return 0, false
-	}
-	return pidDoServidor(string(out), clientAppExe)
+	p, ok := servidorDoCliente()
+	return p.pid, ok
 }
 
 // clientProcStartTime devolve o horario de inicio do processo do cliente branded.
 // Fonte FORA do log — o log nao distingue restart (conexoes cairam) de rotacao
 // benigna (conexoes seguem). (time.Time{}, false) se indisponivel: nesse caso o
-// detector nao age.
+// detector nao age. Sai da mesma leitura do ps que escolhe o processo: o horario e
+// sempre o do processo escolhido, sem uma segunda chamada em que ele ja pode ser outro.
 func clientProcStartTime() (time.Time, bool) {
-	pid, ok := clientProcPID()
+	p, ok := servidorDoCliente()
+	return p.inicio, ok
+}
+
+func servidorDoCliente() (procCliente, bool) {
+	procs, ok := processosDoApp()
 	if !ok {
-		return time.Time{}, false
+		return procCliente{}, false
 	}
-	cmd := exec.Command("ps", "-o", "lstart=", "-p", strconv.FormatUint(uint64(pid), 10))
-	// LC_ALL=C NAO e enfeite. O ps responde no idioma da maquina, e o Mac do teste
-	// (pt-BR) devolveu "qui 20 ago 17:40:23 2026" — dia antes do mes, nomes em
-	// portugues. Sem forcar o idioma neutro, o parser falharia em toda maquina que
-	// nao esteja em ingles, ou seja, em praticamente todo cliente nosso. E o agente
-	// perderia o sinal de restart do cliente, deixando #N preso (fantasma).
+	return escolheServidor(procs, uidConsoleOuNenhum())
+}
+
+// processosDoApp le o ps uma vez, com dono e horario de inicio. (nil, false) se o ps falha.
+//
+// LC_ALL=C NAO e enfeite. O ps responde no idioma da maquina, e o Mac do teste (pt-BR)
+// devolveu "qui 20 ago 17:40:23 2026" — dia antes do mes, nomes em portugues. Sem forcar
+// o idioma neutro, o parser falharia em toda maquina que nao esteja em ingles, ou seja,
+// em praticamente todo cliente nosso. E o agente perderia o sinal de restart do cliente,
+// deixando #N preso (fantasma). O lstart sai no fuso local da maquina.
+func processosDoApp() ([]procCliente, bool) {
+	cmd := exec.Command("ps", "-axo", "pid=,uid=,lstart=,args=")
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
 	out, err := cmd.Output()
 	if err != nil {
-		return time.Time{}, false
+		return nil, false
 	}
-	// lstart sai como "Wed Aug 20 08:14:33 2026", no fuso local da maquina. A
-	// interpretacao vive em saida_macos.go, de proposito SEM build tag: assim ela
-	// tem teste rodando em qualquer maquina, e nao so num Mac.
-	return parseLstart(string(out), time.Local)
+	return processosDoCliente(string(out), clientAppExe, time.Local), true
+}
+
+// uidConsoleOuNenhum: o uid de quem esta no console, ou -1 (tela de login / sem leitura),
+// que e como escolheServidor entende "ninguem".
+func uidConsoleOuNenhum() int {
+	if uid, ok := uidDoConsole(); ok {
+		return uid
+	}
+	return -1
 }
 
 // restartClientService reinicia o cliente branded. Billing B2: e o corte DURO do
@@ -318,6 +418,7 @@ func restartClientService() {
 		out, err := exec.Command("launchctl", "kickstart", "-k", alvo).CombinedOutput()
 		if err != nil {
 			logln("CUT: kickstart %s falhou: %v (%s)", alvo, err, strings.TrimSpace(string(out)))
+			recarregaDoPlist(fmt.Sprintf("gui/%d", uid), plistAgentApp)
 		} else {
 			logln("CUT: %s reiniciado — sessao derrubada, senha nova ativa", alvo)
 		}
@@ -331,7 +432,29 @@ func restartClientService() {
 	alvoDaemon := "system/" + clientDaemonLabel
 	if out, err := exec.Command("launchctl", "kickstart", "-k", alvoDaemon).CombinedOutput(); err != nil {
 		logln("CUT: kickstart %s: %v (%s)", alvoDaemon, err, strings.TrimSpace(string(out)))
+		recarregaDoPlist("system", plistDaemonApp)
 	}
+}
+
+// recarregaDoPlist: o kickstart so reinicia servico CARREGADO. Um servico que levou bootout
+// (a instalacao do app interrompida entre parar e subir, por exemplo) responde "Could not
+// find service" ao kickstart para sempre, e a autocura ficaria tentando de 5 em 5 minutos
+// ate alguem reiniciar o Mac. O bootstrap le o plist de novo e poe o servico de volta.
+//
+// dominio e "system" ou "gui/<uid>"; o do usuario precisa entrar pela sessao dele (asuser).
+func recarregaDoPlist(dominio, plist string) {
+	var cmd *exec.Cmd
+	if dominio == "system" {
+		cmd = exec.Command("launchctl", "bootstrap", "system", plist)
+	} else {
+		uid := strings.TrimPrefix(dominio, "gui/")
+		cmd = exec.Command("launchctl", "asuser", uid, "launchctl", "bootstrap", dominio, plist)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		logln("CLIENTE: bootstrap %s %s: %v (%s)", dominio, filepath.Base(plist), err, strings.TrimSpace(string(out)))
+		return
+	}
+	logln("CLIENTE: %s carregado de novo em %s (estava fora do launchd)", filepath.Base(plist), dominio)
 }
 
 // uidDoConsole devolve o uid de quem esta na frente da maquina, logado na interface
@@ -341,16 +464,19 @@ func restartClientService() {
 // (0, false) quando ninguem esta logado (maquina na tela de login) ou quando a
 // leitura falha. Nesse caso nao existe LaunchAgent de usuario para reiniciar, e o
 // chamador nao age — mesmo principio do resto do arquivo: quem nao sabe, nao mexe.
+//
+// Le o dono direto do stat do sistema, sem chamar o comando stat: agora isto roda a cada
+// tick (homesConfiaveis, escolheServidor), e um processo a mais a cada 3s nao se paga.
 func uidDoConsole() (int, bool) {
-	out, err := exec.Command("stat", "-f", "%u", "/dev/console").Output()
+	fi, err := os.Stat("/dev/console")
 	if err != nil {
 		return 0, false
 	}
-	uid, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil || uid == 0 {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid == 0 {
 		return 0, false
 	}
-	return uid, true
+	return int(st.Uid), true
 }
 
 // ---------------------------------------------------------------------------
@@ -372,10 +498,49 @@ func uidDoConsole() (int, bool) {
 // A espera de 2 minutos e a mesma do Windows, pelo mesmo motivo: o binario ja esta
 // trocado no disco, entao nao ha pressa, e um restart imediato cortaria a resposta
 // do presence que acabou de chegar.
+//
+// E O RESTART CONFERE SE O NOVO FICOU DE PE. Um binario que nao roda (arquitetura errada,
+// release quebrado) faz o launchd relancar o agente a cada 10s, para sempre, e o .old
+// nunca volta sozinho: o Mac fica sem agente ate alguem mexer a mao. Por isso o script,
+// depois do kickstart, espera o agente novo gravar marcaAgenteVivo (ele grava depois de
+// agenteVivoApos de pe, ver runAgent). Se a marca nao vier em 2 minutos, devolve o .old
+// para o lugar, reinicia de novo e anota a versao em updateRecusadoFile, para o agente
+// antigo nao tentar a mesma versao outra vez.
+//
+// Os caminhos e a versao entram como ARGUMENTOS do sh ($1..$6), nunca dentro do texto do
+// script: a versao vem do servidor (assinada, mas ainda assim de fora).
+const scriptRestart = `sleep 120
+rm -f "$3"
+launchctl kickstart -k "$5"
+i=0
+while [ "$i" -lt 120 ]; do
+  [ -f "$3" ] && exit 0
+  sleep 1
+  i=$((i+1))
+done
+[ -f "$2" ] || exit 0
+mv -f "$2" "$1" || exit 1
+printf '%s' "$4" > "$6"
+launchctl kickstart -k "$5"
+`
+
+// marcaAgenteVivo: o agente grava aqui a propria versao depois de agenteVivoApos de pe.
+var marcaAgenteVivo = filepath.Join(baseDir, "agente.vivo")
+
+// agenteVivoApos: o launchd relanca um agente que cai a cada ~10s; 30s de pe separa um
+// binario que roda de um que morre na subida.
+const agenteVivoApos = 30 * time.Second
+
 func agendaRestart() error {
-	alvo := "system/" + agentLaunchdLabel
-	cmd := exec.Command("/bin/sh", "-c",
-		fmt.Sprintf("sleep 120; launchctl kickstart -k %s", alvo))
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("os.Executable: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	cmd := exec.Command("/bin/sh", "-c", scriptRestart, "sh",
+		exe, exe+".old", marcaAgenteVivo, updateAplicado, "system/"+agentLaunchdLabel, updateRecusadoFile)
 	// Setsid: o filho sobrevive a morte deste processo. Sem isso o kickstart morreria
 	// junto com o agente que ele deveria reiniciar.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -409,6 +574,19 @@ func runAgent() {
 		close(stop)
 	}()
 
+	// Prova de vida para o restart do auto-update (agendaRestart): so depois de um tempo
+	// de pe, que um binario que cai na subida nunca alcanca.
+	go func() {
+		select {
+		case <-time.After(agenteVivoApos):
+			_ = os.WriteFile(marcaAgenteVivo, []byte(version), 0o600)
+		case <-stop:
+		}
+	}()
+
+	// Uma instalacao do app interrompida (o agente morreu no meio) deixa o app pela metade.
+	recuperaTrocaDoApp()
+
 	worker(stop)
 }
 
@@ -427,20 +605,30 @@ const modeloDialogo = `display dialog %s with title %s buttons {"OK"} default bu
 // grafica, e um osascript disparado direto dali nao apareceria na tela de ninguem.
 // O asuser injeta o comando na sessao do usuario do console — e o equivalente do que
 // o WTSSendMessage faz no Windows.
+//
+// MAS O asuser TROCA A SESSAO, NAO O USUARIO: sozinho, o osascript rodava como ROOT na
+// tela de quem esta logado. Por isso o sudo -u, como o sobeCliente ja faz para abrir a
+// janela: o dialogo roda com os poderes de quem o ve, e nada alem disso.
 func entregaAviso(titulo, mensagem string) {
 	uid, ok := uidDoConsole()
 	if !ok {
 		logln("aviso nao exibido: nenhuma sessao grafica no momento")
 		return
 	}
+	u := strconv.Itoa(uid)
+	nome, err := exec.Command("/usr/bin/id", "-un", u).Output()
+	if err != nil || strings.TrimSpace(string(nome)) == "" {
+		logln("aviso nao exibido: nao achei o nome do usuario %s (%v)", u, err)
+		return
+	}
 
 	// citaAppleScript NAO e frescura: a mensagem vem do SERVIDOR. Texto com aspas
-	// nao escapadas fecharia o literal e o resto viraria CODIGO AppleScript rodando
-	// como o usuario logado. Ver o teste em saida_macos_test.go.
+	// nao escapadas fecharia o literal e o resto viraria CODIGO AppleScript (que pode
+	// chamar do shell script). Ver o teste em saida_macos_test.go.
 	script := fmt.Sprintf(modeloDialogo,
 		citaAppleScript(mensagem), citaAppleScript(titulo), int(avisoTempoTela.Seconds()))
 
-	out, err := exec.Command("launchctl", "asuser", strconv.Itoa(uid),
+	out, err := exec.Command("launchctl", "asuser", u, "sudo", "-u", strings.TrimSpace(string(nome)),
 		"/usr/bin/osascript", "-e", script).CombinedOutput()
 	if err != nil {
 		logln("aviso NAO exibido (osascript): %v (%s)", err, strings.TrimSpace(string(out)))
@@ -491,8 +679,12 @@ func pidsPorNome(nome string) (map[uint32]bool, bool) {
 }
 
 func lsofSockets(pids map[uint32]bool, ignorar func(porta uint16) bool) (int, bool) {
+	// Nenhum processo = nenhum socket, e isso e uma LEITURA, nao uma falha: e o que o
+	// contaSockets do Windows responde. Tratar como falha deixava a atualizacao do app
+	// adiada para sempre justo no Mac com o app parado ou quebrado — o que mais precisa
+	// da versao nova (acessoEmAndamento dizia "nao consegui ler as conexoes").
 	if len(pids) == 0 {
-		return 0, false
+		return 0, true
 	}
 	lista := make([]string, 0, len(pids))
 	for pid := range pids {
@@ -559,13 +751,42 @@ const (
 	plistAgentApp   = "/Library/LaunchAgents/com.carriez.AcessoFast_server.plist"
 )
 
+// requisitoAssinaturaApp: QUEM pode ter assinado o app que o agente poe em /Applications.
+//
+// O codesign --verify sozinho so prova que a assinatura esta inteira: uma assinatura
+// ad-hoc, ou de qualquer certificado, tambem passa. Mas as permissoes de Gravacao de Tela
+// e Acessibilidade ficam presas ao certificado. Um app assinado por outro caminho
+// instalaria limpo e deixaria a frota com tela preta ate alguem religar a mao em cada Mac.
+// Hoje so o CI protegeria disso (build-app-macos.yml), e com a chave Ed25519 vazada nem
+// ele. O requisito fixa o identificador do bundle e o certificado raiz: o nosso, criado
+// em 02/12/2026 (CN=AcessoFast, SHA-1 2401…81FA, ate 2046; segredo MACOS_APP_P12).
+//
+// Trocar de certificado exige mudar isto ANTES, num agente que ja esteja na frota. O
+// build-app-macos.yml confere o app recem-assinado contra este mesmo texto.
+const requisitoAssinaturaApp = `identifier "br.com.acessofast.client" and certificate root = H"240128c022c53b3dd070e06d1b664375d4be81fa"`
+
+const (
+	// appSubirTimeout: quanto esperar o processo de fundo (--server) do app novo aparecer.
+	appSubirTimeout = 90 * time.Second
+	// appDePeApos: o mesmo processo tem que seguir vivo por este tempo depois de visto. Um
+	// --server que cai na subida volta pelo launchd a cada segundo, com PID novo, e sem
+	// esta espera cada volta pareceria um app de pe.
+	appDePeApos = 10 * time.Second
+)
+
 // instalaApp troca o AcessoFast.app de /Applications pelo do pacote. Mesmo efeito do
 // --silent-install do Windows: para o cliente, troca a pasta, sobe de novo. A config (ID,
 // senha) mora em ~/Library/Preferences e nao e tocada.
 //
 // Antes de mexer em qualquer coisa confere o pacote por dentro: a versao gravada no bundle,
-// que o executavel roda neste Mac e que a assinatura do bundle esta inteira. So entao para
-// os servicos. Se a troca falhar no meio, o app antigo volta para o lugar.
+// que o executavel roda NESTE Mac e que a assinatura esta inteira e e a nossa. Confere de
+// novo se ninguem abriu acesso, e so entao para os servicos.
+//
+// O app antigo fica guardado (appBundleAntigo) ate o processo de fundo do novo subir e
+// ficar de pe. Nao subiu: o antigo volta. Antes ele era apagado na hora, e a confirmacao
+// passava sempre (lia o arquivo de versao do bundle novo e aceitava a janela, que o
+// proprio agente reabre): uma versao que caia na subida ficava registrada como instalada,
+// o servidor parava de oferecer e o Mac ficava sem acesso, sem volta e sem nova tentativa.
 func instalaApp(pacote, versao string) error {
 	tmp := filepath.Join(updateDir, "app-"+versao)
 	_ = os.RemoveAll(tmp)
@@ -584,32 +805,171 @@ func instalaApp(pacote, versao string) error {
 	if err := confereFormatoDoBinario(filepath.Join(novo, "Contents", "MacOS", "AcessoFast")); err != nil {
 		return fmt.Errorf("pacote recusado: %w", err)
 	}
-	if out, err := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", novo).CombinedOutput(); err != nil {
-		return fmt.Errorf("assinatura do bundle nao confere: %v (%s)", err, strings.TrimSpace(string(out)))
+	// Dono e quarentena AQUI, antes de ir para /Applications: no lugar final um erro deixaria
+	// um bundle meio ajustado (e era ignorado). O xattr reclama de arquivo sem o atributo,
+	// entao o erro dele nao diz nada.
+	if out, err := exec.Command("/usr/sbin/chown", "-R", "root:wheel", novo).CombinedOutput(); err != nil {
+		return fmt.Errorf("chown do app novo: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	_ = exec.Command("/usr/bin/xattr", "-dr", "com.apple.quarantine", novo).Run()
+	if err := confereAssinaturaDoApp(novo); err != nil {
+		return err
 	}
 
-	janelaAberta := appJanelaAberta()
-	paraCliente()
-	defer sobeCliente(janelaAberta)
+	// A ultima palavra sobre acesso em andamento e AQUI, logo antes de parar o app: o
+	// download, a descompactacao e o codesign --deep levam seu tempo, e um tecnico que
+	// conectou nesse meio-tempo seria derrubado (caso de 06/10).
+	if motivo := acessoEmAndamento(); motivo != "" {
+		return errAdiado{motivo}
+	}
 
+	procsAntes, _ := processosDoApp()
+	_, haviaServidor := servidorNovo(procsAntes, uidConsoleOuNenhum(), time.Time{})
+	janelaAberta := appJanelaAberta()
+	inicio := time.Now()
+	paraCliente()
+
+	// Daqui ate a confirmacao, o app antigo fica em appBundleAntigo. Se o agente morrer no
+	// meio, recuperaTrocaDoApp (na subida) termina ou desfaz.
 	_ = os.RemoveAll(appBundleAntigo)
 	if err := os.Rename(appBundle, appBundleAntigo); err != nil {
+		sobeCliente(janelaAberta)
 		return fmt.Errorf("tirar o app antigo do lugar: %w", err)
 	}
-	if err := os.Rename(novo, appBundle); err != nil {
-		// Outro volume (nao deveria acontecer no APFS): copia, que preserva links e assinatura.
-		if out, err2 := exec.Command("/usr/bin/ditto", novo, appBundle).CombinedOutput(); err2 != nil {
-			_ = os.RemoveAll(appBundle)
-			if rerr := os.Rename(appBundleAntigo, appBundle); rerr != nil {
-				logln("FATAL app: %s ficou sem app e a restauracao falhou (%v); o antigo esta em %s", appBundle, rerr, appBundleAntigo)
-			}
-			return fmt.Errorf("colocar o app novo no lugar: %v (%s)", err2, strings.TrimSpace(string(out)))
-		}
+	if err := poeNoLugar(novo); err != nil {
+		volta := devolveAppAntigo()
+		mataRestosDoApp()
+		sobeCliente(janelaAberta)
+		return fmt.Errorf("colocar o app novo no lugar: %v%s", err, volta)
 	}
-	_ = exec.Command("/usr/sbin/chown", "-R", "root:wheel", appBundle).Run()
-	_ = exec.Command("/usr/bin/xattr", "-dr", "com.apple.quarantine", appBundle).Run()
-	_ = os.RemoveAll(appBundleAntigo)
+
+	// Durante a troca, o launchd relancou do bundle ANTIGO o --server das outras sessoes
+	// (tela de login, outro usuario logado): esses so levaram pkill, seguem carregados e tem
+	// KeepAlive. Mata de novo: agora o caminho ja e o do app novo, e e dele que eles voltam.
+	mataRestosDoApp()
+	sobeCliente(janelaAberta)
+
+	if !haviaServidor {
+		// Nao havia processo de fundo antes (app parado ou quebrado): nao ha com o que
+		// comparar, e o novo e justamente o que pode consertar.
+		_ = os.RemoveAll(appBundleAntigo)
+		logln("app %s: posto no lugar (nao havia processo de fundo antes para comparar)", versao)
+		return nil
+	}
+	if esperaServidorNovo(inicio, appSubirTimeout) {
+		_ = os.RemoveAll(appBundleAntigo)
+		return nil
+	}
+
+	logln("app %s: o processo de fundo nao ficou de pe em %s — voltando o app anterior", versao, appSubirTimeout)
+	paraCliente()
+	volta := devolveAppAntigo()
+	mataRestosDoApp()
+	sobeCliente(janelaAberta)
+	return fmt.Errorf("o app novo nao subiu e foi desfeito%s", volta)
+}
+
+// confereAssinaturaDoApp: assinatura inteira (todo o bundle, --deep) e assinada por NOS
+// (requisitoAssinaturaApp, so no bundle de fora: o que vem dentro tem identificador proprio).
+func confereAssinaturaDoApp(bundle string) error {
+	if out, err := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", bundle).CombinedOutput(); err != nil {
+		return fmt.Errorf("assinatura do bundle nao confere: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.Command("/usr/bin/codesign", "--verify", "-R", "="+requisitoAssinaturaApp, bundle).CombinedOutput(); err != nil {
+		return fmt.Errorf("o bundle nao foi assinado pelo certificado AcessoFast: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
 	return nil
+}
+
+// poeNoLugar move o app novo para /Applications. Se o rename falhar (outro volume, o que
+// nao deveria acontecer no APFS), copia com ditto, que preserva links e assinatura — no
+// destino LIMPO (o ditto mescla com o que encontra) e conferindo a copia, porque copia pela
+// metade nao avisa.
+func poeNoLugar(novo string) error {
+	if err := os.Rename(novo, appBundle); err == nil {
+		return nil
+	}
+	_ = os.RemoveAll(appBundle)
+	if out, err := exec.Command("/usr/bin/ditto", novo, appBundle).CombinedOutput(); err != nil {
+		return fmt.Errorf("ditto: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if err := confereAssinaturaDoApp(appBundle); err != nil {
+		return fmt.Errorf("a copia nao confere: %w", err)
+	}
+	return nil
+}
+
+// devolveAppAntigo poe appBundleAntigo de volta em appBundle. Devolve um texto para juntar
+// ao log ou ao erro.
+func devolveAppAntigo() string {
+	if _, err := os.Lstat(appBundleAntigo); err != nil {
+		return " (e nao havia app anterior guardado)"
+	}
+	_ = os.RemoveAll(appBundle)
+	if err := os.Rename(appBundleAntigo, appBundle); err != nil {
+		logln("FATAL app: %s ficou sem app e a restauracao falhou (%v); o anterior esta em %s", appBundle, err, appBundleAntigo)
+		return fmt.Sprintf(" (E A RESTAURACAO FALHOU: %v)", err)
+	}
+	return " (o app anterior voltou)"
+}
+
+// esperaServidorNovo: um --server que subiu de desde para ca e que segue vivo (mesmo PID,
+// mesmo horario de inicio) appDePeApos depois de visto. Procura ate limite; limite zero e
+// uma olhada so.
+func esperaServidorNovo(desde time.Time, limite time.Duration) bool {
+	fim := time.Now().Add(limite)
+	for {
+		if procs, ok := processosDoApp(); ok {
+			if p, ok := servidorNovo(procs, uidConsoleOuNenhum(), desde); ok {
+				time.Sleep(appDePeApos)
+				if depois, ok := processosDoApp(); ok {
+					for _, q := range depois {
+						if q.pid == p.pid && q.inicio.Equal(p.inicio) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		if !time.Now().Before(fim) {
+			return false
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// recuperaTrocaDoApp: na subida do agente, termina ou desfaz uma instalacao do app que
+// ficou pela metade (o agente morreu no meio: reboot, kill, queda).
+//
+//   - so o antigo guardado, nada no lugar: o novo nunca entrou. Volta o antigo.
+//   - os dois: o novo entrou e nao chegou a ser confirmado. Para tudo (o que estiver rodando
+//     pode ser do bundle antigo), sobe e espera; o novo nao ficou de pe, volta o antigo.
+//
+// Nos dois casos os servicos podem ter ficado em bootout (o kill caiu entre parar e subir),
+// e so o sobeCliente os carrega de novo.
+func recuperaTrocaDoApp() {
+	if _, err := os.Lstat(appBundleAntigo); err != nil {
+		return
+	}
+	if _, err := os.Lstat(appBundle); err != nil {
+		logln("app: instalacao interrompida antes de o app novo entrar —%s", devolveAppAntigo())
+		mataRestosDoApp()
+		sobeCliente(false)
+		return
+	}
+	logln("app: instalacao interrompida com o app novo no lugar — conferindo se ele fica de pe")
+	inicio := time.Now()
+	paraCliente()
+	sobeCliente(false)
+	if esperaServidorNovo(inicio, appSubirTimeout) {
+		_ = os.RemoveAll(appBundleAntigo)
+		logln("app: o app novo esta de pe; instalacao concluida")
+		return
+	}
+	paraCliente()
+	logln("app: o app novo nao ficou de pe —%s", devolveAppAntigo())
+	mataRestosDoApp()
+	sobeCliente(false)
 }
 
 // appJanelaAberta: a janela do app (o executavel sem --server/--cm/--service) esta aberta?
@@ -628,9 +988,16 @@ func paraCliente() {
 		_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d/%s", uid, clientAgentLabel)).Run()
 	}
 	_ = exec.Command("launchctl", "bootout", "system/"+clientDaemonLabel).Run()
+	mataRestosDoApp()
+	time.Sleep(time.Second)
+}
+
+// mataRestosDoApp: pkill de tudo que roda do app, sem mexer no launchd. O que estiver
+// carregado com KeepAlive (o --server das outras sessoes) volta sozinho, do caminho atual.
+func mataRestosDoApp() {
 	_ = exec.Command("pkill", "-x", "AcessoFast").Run()
 	_ = exec.Command("pkill", "-f", "/Applications/AcessoFast.app/Contents/MacOS/service").Run()
-	time.Sleep(2 * time.Second)
+	time.Sleep(time.Second)
 }
 
 // sobeCliente sobe os servicos de novo (do mesmo jeito que o postinstall do .pkg) e reabre a

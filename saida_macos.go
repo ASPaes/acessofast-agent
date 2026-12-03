@@ -102,8 +102,47 @@ func parseLstart(saida string, loc *time.Location) (time.Time, bool) {
 	return t, true
 }
 
-// pidDoServidor acha, na saida de `ps -axo pid=,args=`, o processo do cliente que
-// RECEBE as sessoes — e so ele.
+// procCliente: uma linha de `ps -axo pid=,uid=,lstart=,args=` que e do executavel do app.
+type procCliente struct {
+	pid    uint32
+	uid    int
+	inicio time.Time
+	args   []string
+}
+
+// processosDoCliente interpreta a saida de
+//
+//	LC_ALL=C ps -axo pid=,uid=,lstart=,args=
+//
+// e devolve as linhas do executavel exe. O lstart ocupa SEMPRE cinco campos com LC_ALL=C
+// ("Wed Aug 20 08:14:33 2026"; o espaco duplo do dia < 10 some no Fields), entao o
+// executavel e o oitavo campo. Linha que nao fecha nesse formato fica de fora: quem nao
+// sabe ler, nao conta.
+func processosDoCliente(saidaPs, exe string, loc *time.Location) []procCliente {
+	var procs []procCliente
+	for _, linha := range strings.Split(saidaPs, "\n") {
+		campos := strings.Fields(linha)
+		if len(campos) < 8 || campos[7] != exe {
+			continue
+		}
+		pid, err := strconv.ParseUint(campos[0], 10, 32)
+		if err != nil || pid == 0 {
+			continue
+		}
+		uid, err := strconv.Atoi(campos[1])
+		if err != nil || uid < 0 {
+			continue
+		}
+		inicio, ok := parseLstart(strings.Join(campos[2:7], " "), loc)
+		if !ok {
+			continue
+		}
+		procs = append(procs, procCliente{pid: uint32(pid), uid: uid, inicio: inicio, args: campos[8:]})
+	}
+	return procs
+}
+
+// escolheServidor acha, entre os processos do app, o que RECEBE as sessoes — e so ele.
 //
 // PROVA DE CAMPO (01/09/2026, sessao viva): o cliente se divide em dois processos,
 //
@@ -115,51 +154,65 @@ func parseLstart(saida string, loc *time.Location) (time.Time, bool) {
 // processo errado daria "sem socket" com sessao viva — e o agente encerraria a
 // sessao de quem esta trabalhando, achando que era fantasma.
 //
-// O ARGUMENTO DEPENDE DE COMO O CLIENTE FOI INICIADO, e isso me pegou:
+// O ARGUMENTO DEPENDE DE COMO O CLIENTE FOI INICIADO:
 //
 //	instalado como servico   AcessoFast --server     <- launchd, o caso do cliente
 //	aberto a mao pela pessoa AcessoFast              <- sem argumento
 //
-// A primeira versao desta funcao exigia AUSENCIA de argumento, porque na coleta de
-// campo o app tinha sido aberto a mao. Com o .pkg instalado, o servidor passou a
-// rodar com --server e o agente parou de enxergar o cliente: dava "servico fora do
-// ar" e a autocura reiniciava um cliente que estava perfeitamente vivo, de 5 em 5
-// minutos, pra sempre.
+// Por isso a regra e por EXCLUSAO (o --cm nunca serve) e por PREFERENCIA, nesta ordem:
 //
-// A regra correta e por EXCLUSAO: o que nunca serve e o --cm (gerenciador de
-// conexoes, sem socket). Entre os demais, o --server tem preferencia — quando ele
-// existe, e ele quem segura a sessao.
-func pidDoServidor(saidaPs, exe string) (uint32, bool) {
-	var comServer, semArgumento uint32
-	for _, linha := range strings.Split(saidaPs, "\n") {
-		campos := strings.Fields(linha)
-		if len(campos) < 2 || campos[1] != exe {
+//  1. o --server de quem esta no console (uidConsole);
+//  2. sem ninguem no console (uidConsole < 0, tela de login), o --server do root;
+//  3. qualquer outro --server — troca rapida de usuario, ou a passagem da tela de login
+//     para a sessao, quando os dois existem por alguns segundos;
+//  4. a janela aberta a mao, sem argumento.
+//
+// Empate fica com o mais NOVO. Antes desta ordem a escolha era o ultimo --server da
+// lista, ou seja, arbitraria: com dois usuarios logados o watchdog podia contar os
+// sockets do usuario errado e, cinco minutos depois, encerrar como fantasma a sessao
+// viva do outro (e girar a senha).
+func escolheServidor(procs []procCliente, uidConsole int) (procCliente, bool) {
+	var melhor procCliente
+	melhorNota := 0
+	for _, p := range procs {
+		if temArgumento(p.args, "--cm") {
 			continue
 		}
-		pid64, err := strconv.ParseUint(campos[0], 10, 32)
-		if err != nil || pid64 == 0 {
-			continue
+		nota := 0
+		switch {
+		case temArgumento(p.args, "--server") && uidConsole >= 0 && p.uid == uidConsole:
+			nota = 4
+		case temArgumento(p.args, "--server") && uidConsole < 0 && p.uid == 0:
+			nota = 3
+		case temArgumento(p.args, "--server"):
+			nota = 2
+		case len(p.args) == 0:
+			nota = 1
+		default:
+			continue // --service, --tray e o que vier: nao recebem sessao
 		}
-		pid := uint32(pid64)
-		argumentos := campos[2:]
-		if temArgumento(argumentos, "--cm") {
-			continue
-		}
-		if temArgumento(argumentos, "--server") {
-			comServer = pid
-			continue
-		}
-		if len(argumentos) == 0 {
-			semArgumento = pid
+		if nota > melhorNota || (nota == melhorNota && p.inicio.After(melhor.inicio)) {
+			melhor, melhorNota = p, nota
 		}
 	}
-	if comServer != 0 {
-		return comServer, true
+	return melhor, melhorNota > 0
+}
+
+// servidorNovo: o --server (so ele, nunca a janela) que subiu de desde para ca, na mesma
+// ordem de preferencia de escolheServidor. E a prova de que o app recem-instalado ficou de
+// pe: a janela nao serve, porque quem a reabre e o proprio agente.
+//
+// O lstart tem resolucao de segundo, entao desde e truncado: um processo que subiu no
+// mesmo segundo da troca conta como novo.
+func servidorNovo(procs []procCliente, uidConsole int, desde time.Time) (procCliente, bool) {
+	desde = desde.Truncate(time.Second)
+	var servidores []procCliente
+	for _, p := range procs {
+		if temArgumento(p.args, "--server") && !p.inicio.Before(desde) {
+			servidores = append(servidores, p)
+		}
 	}
-	if semArgumento != 0 {
-		return semArgumento, true
-	}
-	return 0, false
+	return escolheServidor(servidores, uidConsole)
 }
 
 func temArgumento(argumentos []string, alvo string) bool {
@@ -196,10 +249,11 @@ func parseMapaDePais(saidaPs string) map[uint32]uint32 {
 // citaAppleScript transforma um texto em literal de string do AppleScript.
 //
 // ISTO E FRONTEIRA DE CONFIANCA, nao formatacao. A mensagem do aviso vem do
-// SERVIDOR e vai para dentro de um script na sessao do usuario logado — como ROOT: o
-// launchctl asuser troca a sessao, nao o usuario. Texto com aspas nao escapadas
-// FECHARIA o literal, e o que viesse depois seria executado como codigo — e o macOS
-// deixa o AppleScript chamar `do shell script`.
+// SERVIDOR e vai para dentro de um script na sessao do usuario logado. Texto com aspas
+// nao escapadas FECHARIA o literal, e o que viesse depois seria executado como codigo —
+// e o macOS deixa o AppleScript chamar `do shell script`. Ate 03/12/2026 o script rodava
+// como ROOT (o launchctl asuser troca a sessao, nao o usuario); hoje roda como o usuario
+// (sudo -u, em entregaAviso), mas o escape continua sendo a fronteira.
 //
 // A ordem importa: a barra invertida primeiro (dobrada), senao a escapada da aspa
 // seria escapada de novo e o literal quebraria de outro jeito. Sem dobrar, uma barra

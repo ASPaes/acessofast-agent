@@ -13,7 +13,13 @@
 // arquivo sequer roda aqui.
 package main
 
-import "encoding/binary"
+import (
+	"debug/macho"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+)
 
 const (
 	formatoPE           = "pe"    // Windows
@@ -51,4 +57,56 @@ func formatoAceitoAqui(formato string) bool {
 		}
 	}
 	return false
+}
+
+// confereArquiteturaMachO exige que o Mach-O rode NESTA maquina: o simples tem que ser
+// de 64 bits e da arquitetura dela; o universal tem que trazer a fatia dela.
+//
+// O formato sozinho nao basta. Um release so arm64 num Mac Intel passa no formato, o
+// launchd responde "Bad CPU type" e relanca o agente a cada 10s, para sempre — o mesmo
+// incidente de 01/09, com outro arquivo. No app e pior: o bundle antigo sai do lugar e
+// o Mac fica sem acesso remoto.
+//
+// goarch e o runtime.GOARCH do agente. O agente sai universal, entao roda nativo e a
+// arquitetura dele e a da maquina. (Um agente so Intel rodando no Rosetta pediria a
+// fatia Intel, que tambem roda ali: o erro possivel e recusar demais, nunca de menos.)
+func confereArquiteturaMachO(r io.ReaderAt, goarch string) error {
+	var quer macho.Cpu
+	switch goarch {
+	case "arm64":
+		quer = macho.CpuArm64
+	case "amd64":
+		quer = macho.CpuAmd64
+	default:
+		return fmt.Errorf("arquitetura %q nao suportada no Mac", goarch)
+	}
+
+	fat, err := macho.NewFatFile(r)
+	if err == nil {
+		defer fat.Close()
+		var tem []string
+		for _, a := range fat.Arches {
+			if a.Cpu == quer {
+				return nil
+			}
+			tem = append(tem, a.Cpu.String())
+		}
+		return fmt.Errorf("universal sem a fatia %s (tem %v)", quer, tem)
+	}
+	if !errors.Is(err, macho.ErrNotFat) {
+		return fmt.Errorf("universal ilegivel: %w", err)
+	}
+
+	f, err := macho.NewFile(r)
+	if err != nil {
+		return fmt.Errorf("Mach-O ilegivel: %w", err)
+	}
+	defer f.Close()
+	if f.Magic != macho.Magic64 {
+		return fmt.Errorf("Mach-O de 32 bits (%s): o macOS atual nao roda", f.Cpu)
+	}
+	if f.Cpu != quer {
+		return fmt.Errorf("Mach-O de %s, esta maquina e %s", f.Cpu, quer)
+	}
+	return nil
 }

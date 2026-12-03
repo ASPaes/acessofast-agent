@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -44,6 +45,24 @@ const updatePubKeyB64 = "IADLOND+FJeXkthXym/2AoPr6/336ITnC3TvOD1hGQs="
 // updateDir: onde o binario baixado espera ate ser verificado e trocado. Derivado do
 // baseDir, que e definido por plataforma (plat_windows.go / plat_darwin.go).
 var updateDir = filepath.Join(baseDir, "update")
+
+// updateRecusadoFile: versao do agente que subiu e nao ficou de pe nesta maquina (o restart
+// do Mac devolve o binario anterior e grava a versao aqui). aplicaUpdate nao tenta de novo.
+var updateRecusadoFile = filepath.Join(baseDir, "update.recusado")
+
+// limpaUpdateDir apaga o que sobrou de atualizacoes anteriores: downloads interrompidos
+// (.part), pacotes de instalacoes que o agente nao chegou a limpar (morreu no meio) e
+// pastas de extracao do app no Mac. Roda na subida, quando nada dali esta em uso. Um
+// arquivo ainda preso (instalador do app rodando no Windows) falha calado e sai na proxima.
+func limpaUpdateDir() {
+	entradas, err := os.ReadDir(updateDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entradas {
+		_ = os.RemoveAll(filepath.Join(updateDir, e.Name()))
+	}
+}
 
 const (
 	// Teto do download. O agente tem ~8 MB; 100 MB e folga larga que ainda impede
@@ -294,6 +313,12 @@ func confereFormatoDoBinario(caminho string) error {
 	if !formatoAceitoAqui(formato) {
 		return fmt.Errorf("o binario baixado e %q e nao roda nesta plataforma", formato)
 	}
+	// Mach-O e do Mac, mas nem todo Mach-O roda NESTE Mac (formato_binario.go).
+	if formato == formatoMachO || formato == formatoUniversal {
+		if err := confereArquiteturaMachO(f, runtime.GOARCH); err != nil {
+			return fmt.Errorf("o binario baixado nao roda neste Mac: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -306,6 +331,16 @@ func aplicaUpdate(u *updateInfo) {
 	if motivo := motivoPular(u, version, updateAplicado, updateTries[u.Version]); motivo != "" {
 		if version == "dev" {
 			logln("update %s ignorado: %s", u.Version, motivo)
+		}
+		return
+	}
+	// Versao que ja subiu nesta maquina e nao ficou de pe: o restart do Mac (agendaRestart)
+	// devolveu o binario anterior e anotou a versao aqui. Sem isto o agente rebaixaria,
+	// trocaria e cairia de novo a cada poucos minutos, para sempre.
+	if recusada := readTrim(updateRecusadoFile); recusada != "" && recusada == u.Version {
+		if updateTries[u.Version] == 0 {
+			logln("update %s ignorado: ja caiu nesta maquina e o anterior voltou (%s)", u.Version, updateRecusadoFile)
+			updateTries[u.Version] = updateMaxTries
 		}
 		return
 	}
@@ -326,6 +361,8 @@ func aplicaUpdate(u *updateInfo) {
 			u.Version, err, updateTries[u.Version], updateMaxTries)
 		return
 	}
+	// A troca leva uma COPIA para o lado do executavel; o baixado nao serve para mais nada.
+	defer os.Remove(verificado)
 
 	// ASSINATURA E HASH PROVAM PROCEDENCIA, NAO APLICABILIDADE. Em 01/09/2026 o
 	// servidor ofereceu a um agente macOS o binario do WINDOWS: os dois testes acima

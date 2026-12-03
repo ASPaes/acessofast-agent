@@ -28,6 +28,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -129,6 +130,13 @@ func acessoEmAndamento() string {
 	return ""
 }
 
+// errAdiado: a instalacao parou antes de mexer em qualquer coisa porque um acesso remoto
+// comecou no meio do caminho (instalaApp do Mac confere de novo logo antes de parar o app).
+// Nao e falha: nao gasta tentativa.
+type errAdiado struct{ motivo string }
+
+func (e errAdiado) Error() string { return "adiado (" + e.motivo + ")" }
+
 // pegaAtualizacaoDoApp entrega (e limpa) o bloco recebido no presence.
 func pegaAtualizacaoDoApp() *updateInfo {
 	u := appUpdatePendente
@@ -156,6 +164,18 @@ func aplicaAtualizacaoDoApp(u *updateInfo) {
 		return
 	}
 
+	// O agente acabou de trocar o proprio binario e tem um restart agendado (~2 min,
+	// agendaRestart). A instalacao do app leva minutos e cairia no meio desse restart: no
+	// Mac, um kill entre parar e subir os servicos deixa o app em bootout, e um kill entre
+	// as duas renomeacoes deixa /Applications sem o app. O agente novo instala no proximo
+	// presence, com o caminho livre.
+	if updateAplicado != "" {
+		if appUpdateTries[u.Version] == 0 {
+			logln("app %s: adiado (o agente %s reinicia antes)", u.Version, updateAplicado)
+		}
+		return
+	}
+
 	// Ultima conferencia de acesso, direto nos sockets, nos DOIS sentidos: instalar mata todo
 	// AcessoFast.exe da maquina. O presence so prova que ninguem esta acessando ESTA maquina;
 	// nao ve o tecnico acessando OUTRA a partir dela (janela de sessao do usuario, fora da
@@ -180,11 +200,28 @@ func aplicaAtualizacaoDoApp(u *updateInfo) {
 			u.Version, err, appUpdateTries[u.Version], updateMaxTries)
 		return
 	}
+	// O pacote so serve para esta instalacao: sem isto cada versao deixava o seu (o .zip do
+	// Mac tem dezenas de MB) no updateDir para sempre. No Windows o instalador pode ainda estar
+	// rodando quando chegamos aqui; a remocao falha calada e a limpeza da subida pega depois.
+	defer os.Remove(verificado)
+
+	// A conferencia de acesso la de cima ficou para tras: o download pode levar minutos
+	// (timeout de 10), e um tecnico que abriu acesso nesse meio-tempo seria derrubado pela
+	// instalacao. Confere de novo. Adiar aqui nao conta como tentativa falha.
+	if motivo := acessoEmAndamento(); motivo != "" {
+		appUpdateTries[u.Version]--
+		logln("app %s: adiado depois do download (%s)", u.Version, motivo)
+		return
+	}
 
 	exe, _ := findRustDeskExe()
 	idAntes := rustdeskID
 
 	if err := instalaApp(verificado, u.Version); err != nil {
+		var adiado errAdiado
+		if errors.As(err, &adiado) {
+			appUpdateTries[u.Version]--
+		}
 		logln("app %s: %v (tentativa %d/%d)", u.Version, err, appUpdateTries[u.Version], updateMaxTries)
 		return
 	}

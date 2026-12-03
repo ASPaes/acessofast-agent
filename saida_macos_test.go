@@ -4,6 +4,7 @@
 package main
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -154,33 +155,53 @@ func TestParseLstartRejeitaSaidaLocalizada(t *testing.T) {
 // maquina respondeu.
 // ---------------------------------------------------------------------------
 
+// linhaPs monta uma linha de `LC_ALL=C ps -axo pid=,uid=,lstart=,args=`. As saidas de campo
+// abaixo foram coletadas com `pid=,args=`; o dono e o horario foram acrescentados em
+// 03/12/2026, quando a leitura passou a pedir os dois (o resto da linha e o que a maquina
+// respondeu).
+func linhaPs(pid, uid int, lstart, resto string) string {
+	return fmt.Sprintf("%6d %5d %s %s\n", pid, uid, lstart, resto)
+}
+
+const lstartPadrao = "Tue Sep  1 09:54:38 2026"
+
+func pidEscolhido(t *testing.T, saida string, uidConsole int) (uint32, bool) {
+	t.Helper()
+	p, ok := escolheServidor(processosDoCliente(saida, clientAppExeMac, time.UTC), uidConsole)
+	return p.pid, ok
+}
+
+const clientAppExeMac = "/Applications/AcessoFast.app/Contents/MacOS/AcessoFast"
+
 // O cliente se divide em dois processos e so um segura o socket da sessao. Vigiar o
 // errado daria "sem socket" com sessao viva — e o agente encerraria a sessao de quem
 // esta trabalhando, achando que era fantasma.
-func TestPidDoServidorIgnoraOCm(t *testing.T) {
-	const exe = "/Applications/AcessoFast.app/Contents/MacOS/AcessoFast"
-	saida := "  38229 " + exe + "\n" +
-		"  38975 " + exe + " --cm\n"
+func TestEscolheServidorIgnoraOCm(t *testing.T) {
+	const exe = clientAppExeMac
+	saida := linhaPs(38229, 501, lstartPadrao, exe) +
+		linhaPs(38975, 501, lstartPadrao, exe+" --cm")
 
-	got, ok := pidDoServidor(saida, exe)
+	got, ok := pidEscolhido(t, saida, 501)
 	if !ok {
 		t.Fatal("nao achou o processo do servidor")
 	}
 	if got != 38229 {
-		t.Errorf("pidDoServidor = %d, esperava 38229 (o --cm e 38975 e nao vale)", got)
+		t.Errorf("escolheServidor = %d, esperava 38229 (o --cm e 38975 e nao vale)", got)
 	}
 }
 
-func TestPidDoServidorSemCliente(t *testing.T) {
-	const exe = "/Applications/AcessoFast.app/Contents/MacOS/AcessoFast"
+func TestEscolheServidorSemCliente(t *testing.T) {
+	const exe = clientAppExeMac
 	casos := map[string]string{
-		"nenhum processo":      "",
-		"so o cm":              "  38975 " + exe + " --cm\n",
-		"outro app parecido":   "  4242 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n",
-		"linha sem pid valido": "  abc " + exe + "\n",
+		"nenhum processo":         "",
+		"so o cm":                 linhaPs(38975, 501, lstartPadrao, exe+" --cm"),
+		"outro app parecido":      linhaPs(4242, 501, lstartPadrao, "/Applications/RustDesk.app/Contents/MacOS/RustDesk"),
+		"linha sem pid valido":    "  abc   501 " + lstartPadrao + " " + exe + "\n",
+		"formato antigo, sem uid": "  38229 " + exe + "\n",
+		"so o --service":          linhaPs(77, 0, lstartPadrao, exe+" --service"),
 	}
 	for nome, saida := range casos {
-		if _, ok := pidDoServidor(saida, exe); ok {
+		if _, ok := pidEscolhido(t, saida, 501); ok {
 			t.Errorf("%s: devia dar false", nome)
 		}
 	}
@@ -230,32 +251,89 @@ func TestParseLstartComSaidaRealDeCampo(t *testing.T) {
 }
 
 // A COLETA DE 01/09 COM O .pkg INSTALADO mostrou o que a anterior nao podia mostrar:
-// iniciado pelo launchd, o servidor roda com --server. A primeira versao desta funcao
+// iniciado pelo launchd, o servidor roda com --server. A primeira versao desta regra
 // exigia AUSENCIA de argumento e nao o enxergava — o agente dava "servico fora do ar"
 // e a autocura reiniciava, de 5 em 5 minutos, um cliente que estava vivo.
-func TestPidDoServidorComOClienteInstaladoComoServico(t *testing.T) {
-	const exe = "/Applications/AcessoFast.app/Contents/MacOS/AcessoFast"
+func TestEscolheServidorComOClienteInstaladoComoServico(t *testing.T) {
+	const exe = clientAppExeMac
 
 	// Saida real da maquina: o servidor na sessao do usuario, e o helper root, que
 	// tem outro caminho de executavel e por isso nem entra na conta.
-	saida := "  45382 " + exe + " --server\n" +
-		"  45384 /Applications/AcessoFast.app/Contents/MacOS/service\n"
-	got, ok := pidDoServidor(saida, exe)
+	saida := linhaPs(45382, 501, lstartPadrao, exe+" --server") +
+		linhaPs(45384, 0, lstartPadrao, "/Applications/AcessoFast.app/Contents/MacOS/service")
+	got, ok := pidEscolhido(t, saida, 501)
 	if !ok || got != 45382 {
-		t.Errorf("pidDoServidor = %d (ok=%v), esperava 45382", got, ok)
+		t.Errorf("escolheServidor = %d (ok=%v), esperava 45382", got, ok)
 	}
 
 	// Com os dois presentes, o --server vence o sem-argumento: quando ele existe, e
 	// ele quem segura a sessao.
-	ambos := "  100 " + exe + "\n  200 " + exe + " --server\n  300 " + exe + " --cm\n"
-	got, ok = pidDoServidor(ambos, exe)
+	ambos := linhaPs(100, 501, lstartPadrao, exe) + linhaPs(200, 501, lstartPadrao, exe+" --server") +
+		linhaPs(300, 501, lstartPadrao, exe+" --cm")
+	got, ok = pidEscolhido(t, ambos, 501)
 	if !ok || got != 200 {
-		t.Errorf("pidDoServidor = %d (ok=%v), esperava 200 (--server)", got, ok)
+		t.Errorf("escolheServidor = %d (ok=%v), esperava 200 (--server)", got, ok)
 	}
+}
 
-	// So o --cm rodando nao e servidor nenhum.
-	if _, ok := pidDoServidor("  300 "+exe+" --cm\n", exe); ok {
-		t.Error("--cm sozinho nao pode ser tomado por servidor")
+// Mais de um --server ao mesmo tempo: troca rapida de usuario, ou a passagem da tela de
+// login para a sessao. A escolha antiga ficava com o ULTIMO da lista; o watchdog podia
+// contar os sockets do usuario errado e encerrar como fantasma a sessao viva do outro.
+func TestEscolheServidorPrefereQuemEstaNoConsole(t *testing.T) {
+	const exe = clientAppExeMac
+	saida := linhaPs(500, 0, "Tue Sep  1 08:00:00 2026", exe+" --server") + // tela de login
+		linhaPs(600, 501, "Tue Sep  1 09:00:00 2026", exe+" --server") + // quem esta no console
+		linhaPs(700, 502, "Tue Sep  1 10:00:00 2026", exe+" --server") // outro usuario, mais novo
+
+	if got, _ := pidEscolhido(t, saida, 501); got != 600 {
+		t.Errorf("com o 501 no console escolheu %d, esperava 600", got)
+	}
+	if got, _ := pidEscolhido(t, saida, 502); got != 700 {
+		t.Errorf("com o 502 no console escolheu %d, esperava 700", got)
+	}
+	if got, _ := pidEscolhido(t, saida, -1); got != 500 {
+		t.Errorf("na tela de login escolheu %d, esperava 500 (o do root)", got)
+	}
+	// Quem esta no console nao tem --server (ainda subindo): fica o mais novo dos outros.
+	if got, _ := pidEscolhido(t, saida, 503); got != 700 {
+		t.Errorf("sem --server do console escolheu %d, esperava 700 (o mais novo)", got)
+	}
+}
+
+// O horario sai da mesma linha que escolhe o processo, e o lstart com dia de um digito
+// tem espaco duplo. Linha com lstart em portugues (sem o LC_ALL=C) nao conta.
+func TestProcessosDoClienteLeDonoEHorario(t *testing.T) {
+	const exe = clientAppExeMac
+	saida := linhaPs(45382, 501, "Tue Sep  1 09:54:38 2026", exe+" --server") +
+		"  45383   501 ter  1 set 09:54:38 2026 " + exe + " --server\n"
+	procs := processosDoCliente(saida, exe, time.UTC)
+	if len(procs) != 1 {
+		t.Fatalf("leu %d processos, esperava 1 (a linha em portugues fica de fora)", len(procs))
+	}
+	p := procs[0]
+	if p.pid != 45382 || p.uid != 501 || !temArgumento(p.args, "--server") {
+		t.Errorf("leu %+v", p)
+	}
+	if want := time.Date(2026, time.September, 1, 9, 54, 38, 0, time.UTC); !p.inicio.Equal(want) {
+		t.Errorf("inicio = %s, esperava %s", p.inicio, want)
+	}
+}
+
+// A confirmacao da instalacao do app: so vale um --server que subiu DEPOIS da troca. O
+// antigo nao prova nada, e a janela tambem nao (quem a reabre e o proprio agente).
+func TestServidorNovoSoContaOQueSubiuDepois(t *testing.T) {
+	const exe = clientAppExeMac
+	troca := time.Date(2026, time.December, 3, 10, 0, 0, 500e6, time.UTC)
+	antigo := linhaPs(100, 501, "Thu Dec  3 09:59:59 2026", exe+" --server")
+	janela := linhaPs(200, 501, "Thu Dec  3 10:00:05 2026", exe)
+	mesmoSegundo := linhaPs(300, 501, "Thu Dec  3 10:00:00 2026", exe+" --server")
+
+	if _, ok := servidorNovo(processosDoCliente(antigo+janela, exe, time.UTC), 501, troca); ok {
+		t.Error("aceitou o --server de antes da troca, ou a janela")
+	}
+	p, ok := servidorNovo(processosDoCliente(antigo+janela+mesmoSegundo, exe, time.UTC), 501, troca)
+	if !ok || p.pid != 300 {
+		t.Errorf("servidorNovo = %d (ok=%v), esperava 300 (subiu no segundo da troca)", p.pid, ok)
 	}
 }
 

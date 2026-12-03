@@ -213,6 +213,9 @@ func discoverRustdeskID() string {
 	for _, g := range globs {
 		matches, _ := filepath.Glob(g)
 		for _, m := range matches {
+			if _, ok := arquivoDoClienteConfiavel(m); !ok {
+				continue
+			}
 			b, err := os.ReadFile(m)
 			if err != nil {
 				continue
@@ -243,7 +246,7 @@ func findRustdeskLog() string {
 	for _, p := range serverLogs {
 		matches, _ := filepath.Glob(p)
 		for _, m := range matches {
-			if fi, err := os.Stat(m); err == nil && fi.ModTime().After(bestT) {
+			if fi, ok := arquivoDoClienteConfiavel(m); ok && fi.ModTime().After(bestT) {
 				bestT = fi.ModTime()
 				best = m
 			}
@@ -951,6 +954,7 @@ func (t *tailer) poll() {
 
 func worker(stop <-chan struct{}) {
 	logln("===== AcessoFast agent iniciado =====")
+	limpaUpdateDir() // sobras de atualizacoes anteriores (update.go)
 	// ANTES de ler o token: se o cliente foi reinstalado, o ID mudou e o token velho
 	// nao vale mais. Ver revalidaRustdeskID.
 	revalidaRustdeskID()
