@@ -23,13 +23,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -43,10 +42,29 @@ import (
 // mesma chave, sempre.
 const updatePubKeyB64 = "IADLOND+FJeXkthXym/2AoPr6/336ITnC3TvOD1hGQs="
 
+// updateDir: onde o binario baixado espera ate ser verificado e trocado. Derivado do
+// baseDir, que e definido por plataforma (plat_windows.go / plat_darwin.go).
+var updateDir = filepath.Join(baseDir, "update")
+
+// updateRecusadoFile: versao do agente que subiu e nao ficou de pe nesta maquina (o restart
+// do Mac devolve o binario anterior e grava a versao aqui). aplicaUpdate nao tenta de novo.
+var updateRecusadoFile = filepath.Join(baseDir, "update.recusado")
+
+// limpaUpdateDir apaga o que sobrou de atualizacoes anteriores: downloads interrompidos
+// (.part), pacotes de instalacoes que o agente nao chegou a limpar (morreu no meio) e
+// pastas de extracao do app no Mac. Roda na subida, quando nada dali esta em uso. Um
+// arquivo ainda preso (instalador do app rodando no Windows) falha calado e sai na proxima.
+func limpaUpdateDir() {
+	entradas, err := os.ReadDir(updateDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entradas {
+		_ = os.RemoveAll(filepath.Join(updateDir, e.Name()))
+	}
+}
+
 const (
-	updateDir = baseDir + `\update`
-	// Nome da tarefa que reinicia o servico depois da troca.
-	updateTaskName = "AcessoFastAgentRestart"
 	// Teto do download. O agente tem ~8 MB; 100 MB e folga larga que ainda impede
 	// um servidor hostil de encher o disco da maquina do cliente.
 	updateMaxBytes = 100 << 20
@@ -121,7 +139,7 @@ func verificaAssinaturaDe(u *updateInfo, manifesto func(version, sha256hex strin
 // conteudo casa com o sha256 do manifesto ja verificado. O hash e calculado durante
 // a escrita (streaming) — nao carregamos o binario inteiro em memoria.
 func baixaEConfere(u *updateInfo) (string, error) {
-	return baixaEConfereComo(u, "acessofast-agent-"+u.Version+".exe")
+	return baixaEConfereComo(u, "acessofast-agent-"+u.Version+exeSuffix)
 }
 
 // baixaEConfereComo e o download com o nome do arquivo de cada produto (agente ou app).
@@ -247,39 +265,10 @@ func trocaBinario(verificado string) error {
 	return nil
 }
 
-// agendaRestart marca o restart do servico pra daqui a pouco. O servico nao se
-// reinicia sozinho: quem chama o 'net stop' morre no meio do proprio comando, e o
-// 'net start' nunca roda. Por isso o restart sai de um processo de fora — a tarefa
-// agendada.
-//
+// agendaRestart (por plataforma) faz o agente voltar a subir ja no binario novo.
 // Falhar aqui NAO e grave e por isso o chamador so loga: o binario novo JA esta no
 // caminho certo, entao o proximo boot da maquina (ou qualquer restart do servico)
-// ja sobe na versao nova. A tarefa so antecipa isso.
-func agendaRestart() error {
-	agora := time.Now()
-	quando := agora.Add(2 * time.Minute)
-	// Sem /sd (data), o schtasks assume hoje — e recusa uma hora que ja passou.
-	// Passar a data resolveria, mas o formato de /sd segue o locale do Windows
-	// (dd/MM/yyyy aqui, MM/dd/yyyy em outro) e errar isso agendaria pra data
-	// errada silenciosamente. Na virada do dia, entao, simplesmente nao agendamos:
-	// o proximo 'presence' (60s) tenta de novo, ja no dia seguinte.
-	if quando.Day() != agora.Day() {
-		return errors.New("virada de dia: adiando o agendamento pro proximo presence")
-	}
-	cmd := exec.Command("schtasks", "/create",
-		"/tn", updateTaskName,
-		"/tr", `cmd /c net stop `+serviceName+` & net start `+serviceName,
-		"/sc", "once",
-		"/st", quando.Format("15:04"),
-		"/ru", "SYSTEM",
-		"/rl", "HIGHEST",
-		"/f",
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("schtasks: %v (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
+// ja sobe na versao nova. O agendamento so antecipa isso.
 
 // motivoPular decide se um manifesto deve ser IGNORADO e diz por que; "" significa
 // "pode aplicar". E deliberadamente PURA — sem rede, disco nem estado global — para
@@ -308,6 +297,31 @@ func motivoPular(u *updateInfo, versaoAtual, jaAplicado string, tentativas int) 
 	return ""
 }
 
+// confereFormatoDoBinario recusa um arquivo que nao roda nesta plataforma. Le apenas
+// o cabecalho: o bastante pra distinguir um executavel do Windows de um do macOS.
+// Nao e papel daqui julgar se o binario e bom — so se ele e DAQUI.
+func confereFormatoDoBinario(caminho string) error {
+	f, err := os.Open(caminho)
+	if err != nil {
+		return fmt.Errorf("abrir o binario baixado: %w", err)
+	}
+	defer f.Close()
+
+	var cabecalho [8]byte
+	n, _ := io.ReadFull(f, cabecalho[:])
+	formato := formatoDoBinario(cabecalho[:n])
+	if !formatoAceitoAqui(formato) {
+		return fmt.Errorf("o binario baixado e %q e nao roda nesta plataforma", formato)
+	}
+	// Mach-O e do Mac, mas nem todo Mach-O roda NESTE Mac (formato_binario.go).
+	if formato == formatoMachO || formato == formatoUniversal {
+		if err := confereArquiteturaMachO(f, runtime.GOARCH); err != nil {
+			return fmt.Errorf("o binario baixado nao roda neste Mac: %w", err)
+		}
+	}
+	return nil
+}
+
 // aplicaUpdate roda o fluxo inteiro. Chamado SO no ramo de 'presence' do worker —
 // ou seja, com a maquina comprovadamente ociosa. Nunca no meio de um atendimento.
 func aplicaUpdate(u *updateInfo) {
@@ -317,6 +331,16 @@ func aplicaUpdate(u *updateInfo) {
 	if motivo := motivoPular(u, version, updateAplicado, updateTries[u.Version]); motivo != "" {
 		if version == "dev" {
 			logln("update %s ignorado: %s", u.Version, motivo)
+		}
+		return
+	}
+	// Versao que ja subiu nesta maquina e nao ficou de pe: o restart do Mac (agendaRestart)
+	// devolveu o binario anterior e anotou a versao aqui. Sem isto o agente rebaixaria,
+	// trocaria e cairia de novo a cada poucos minutos, para sempre.
+	if recusada := readTrim(updateRecusadoFile); recusada != "" && recusada == u.Version {
+		if updateTries[u.Version] == 0 {
+			logln("update %s ignorado: ja caiu nesta maquina e o anterior voltou (%s)", u.Version, updateRecusadoFile)
+			updateTries[u.Version] = updateMaxTries
 		}
 		return
 	}
@@ -335,6 +359,18 @@ func aplicaUpdate(u *updateInfo) {
 	if err != nil {
 		logln("update %s falhou no download/hash: %v (tentativa %d/%d)",
 			u.Version, err, updateTries[u.Version], updateMaxTries)
+		return
+	}
+	// A troca leva uma COPIA para o lado do executavel; o baixado nao serve para mais nada.
+	defer os.Remove(verificado)
+
+	// ASSINATURA E HASH PROVAM PROCEDENCIA, NAO APLICABILIDADE. Em 01/09/2026 o
+	// servidor ofereceu a um agente macOS o binario do WINDOWS: os dois testes acima
+	// PASSARAM (o arquivo e legitimo, so e de outro sistema), o agente trocou o
+	// proprio binario e morreu no restart seguinte, porque o launchd nao executa um
+	// PE. Faltava perguntar se o arquivo sequer roda AQUI.
+	if err := confereFormatoDoBinario(verificado); err != nil {
+		logln("update %s RECUSADO: %v", u.Version, err)
 		return
 	}
 

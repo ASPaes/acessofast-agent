@@ -1,0 +1,249 @@
+name: Build AcessoFast Agent (macOS)
+run-name: "AcessoFast Agent macOS — ${{ github.sha }}"
+
+# Compila o agente pra macOS (arm64 + Intel) num binario universal.
+#
+# POR QUE UM ARQUIVO SEPARADO, e nao um job dentro do build-agent.yml:
+#   o build-agent.yml sustenta a frota Windows em producao — ele publica o release
+#   assinado que alimenta o auto-update. Um job macOS ali dentro deixaria a run
+#   INTEIRA vermelha quando o lado Mac quebrasse, e a leitura no GitHub viraria "o
+#   build do agente quebrou". Separado, o macOS falha sozinho, sem contaminar o
+#   sinal do que ja esta em producao.
+#
+# POR QUE RUNNER macOS e nao cross-compile do ubuntu (que o Go faria em segundos):
+#   1. lipo, pra fundir arm64 + amd64 num binario universal — so existe no macOS;
+#   2. codesign — em Apple Silicon o sistema MATA binario sem assinatura nenhuma,
+#      entao assinar nao e cosmetico como no Windows, e requisito pra rodar.
+#   Runner macOS e gratuito neste repo porque ele e publico.
+#
+# RELEASE (auto-update), so no push da main: o binario universal entra no MESMO release do
+# agente do Windows (mesma versao, mesmo commit) como acessofast-agent-darwin, e o resumo traz
+# o SQL do agent_releases com platform 'darwin'. Catalogadas as duas linhas, uma liberacao na
+# tela Atualizacoes vale para Windows e Mac; o servidor so entrega a cada maquina a linha do
+# sistema dela (resolve_agent_update*), e o agente ainda confere o formato do binario.
+
+on:
+  workflow_dispatch:
+  # Chamado pelo build-installer-macos.yml: o instalador leva o binario produzido
+  # AQUI, e nao um compilado por conta propria. Um instalador que compila o seu
+  # proprio agente entrega uma coisa e o auto-update entrega outra.
+  workflow_call:
+  push:
+    branches: [main, master]
+    paths:
+      - "*.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/build-agent-macos.yml"
+
+permissions:
+  # write: o release do auto-update, so no push da main.
+  contents: write
+
+jobs:
+  build:
+    name: Universal (arm64 + Intel)
+    runs-on: macos-15-intel
+
+    # CGO DESLIGADO NO JOB INTEIRO, e nao so nos passos de build.
+    #
+    # Com cgo ligado (o padrao do `go test` nativo no macOS) a linkagem passa pelo
+    # linker da Apple, que produz um binario de teste sem LC_UUID — e o dyld recusa
+    # carregar: "missing LC_UUID load command", abort trap em 0.002s, antes de rodar
+    # teste nenhum.
+    #
+    # Alem de consertar, isto ALINHA o teste ao produto: o agente e entregue com
+    # CGO_ENABLED=0 nas duas plataformas, entao testar com cgo ligado seria exercitar
+    # uma configuracao que nunca sai daqui.
+    #
+    # No nivel do JOB de proposito: este mesmo defeito ja tinha sido corrigido no
+    # verifica-plataformas.yml e voltou aqui, porque la a correcao foi por passo.
+    env:
+      CGO_ENABLED: "0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go (versao do go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Baixar dependencias
+        run: go mod download
+
+      # Mesmo papel do vet do build Windows: compila pro alvo real e pega erro de
+      # tipo/build. As DUAS arquiteturas, porque o binario universal so e util se as
+      # duas compilarem — e um erro de tamanho de tipo apareceria so numa delas.
+      - name: Vet (darwin arm64 e amd64)
+        run: |
+          set -euo pipefail
+          GOOS=darwin GOARCH=arm64 go vet ./...
+          GOOS=darwin GOARCH=amd64 go vet ./...
+
+      # Roda nativo: aqui, e so aqui, executam os testes marcados com //go:build
+      # darwin — a trava dos caminhos de credencial do Mac e a do rotulo do
+      # LaunchDaemon, que e contrato com o .plist do instalador.
+      - name: Testes (darwin, nativos)
+        run: go test ./...
+
+      - name: Build universal
+        env:
+          ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          LDFLAGS="-s -w"
+          if [ -n "${ANON_KEY:-}" ]; then
+            LDFLAGS="$LDFLAGS -X main.anonKey=${ANON_KEY}"
+            echo "::notice::anonKey injetado via repo Variable SUPABASE_ANON_KEY"
+          else
+            echo "::notice::SUPABASE_ANON_KEY vazio — usando o fallback hardcoded do main.go (mesma chave)"
+          fi
+
+          # MESMO formato de versao do build Windows (AAAA.MM.DD-sha7). Nao e
+          # cosmetico: o painel ordena builds comparando string, sem semver, e um
+          # formato diferente por plataforma quebraria essa ordenacao.
+          # Data do COMMIT (UTC), e nao do build: o agente do Windows e o do Mac compilam em
+          # workflows separados, e um par que cruzasse a meia-noite UTC sairia com versoes
+          # diferentes. Com o mesmo rotulo, uma liberacao na tela Atualizacoes vale para os dois.
+          VERSION="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y.%m.%d)-${GITHUB_SHA::7}"
+          LDFLAGS="$LDFLAGS -X main.version=${VERSION}"
+          echo "::notice::version=${VERSION}"
+          echo "AGENT_VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" \
+              go build -trimpath -ldflags "$LDFLAGS" -o "acessofast-agent-$arch" .
+          done
+
+          # Um binario so, que roda nativo em Apple Silicon e em Mac Intel. O
+          # instalador leva um arquivo unico e nao precisa escolher arquitetura na
+          # maquina do cliente.
+          lipo -create -output acessofast-agent \
+            acessofast-agent-arm64 acessofast-agent-amd64
+          rm -f acessofast-agent-arm64 acessofast-agent-amd64
+          lipo -info acessofast-agent
+
+      # O lipo INVALIDA a assinatura que o proprio linker do Go poe no binario
+      # arm64 — o resultado da fusao nasce sem assinatura valida, e em Apple Silicon
+      # isso e binario que o sistema recusa executar. Por isso assinamos aqui, depois
+      # da fusao, sempre.
+      #
+      # Com o certificado (secret presente): Developer ID + hardened runtime +
+      # timestamp, que e o que a notarizacao exige mais tarde.
+      # Sem o certificado: assinatura ad-hoc, que faz o binario RODAR na maquina mas
+      # NAO passa pelo Gatekeeper quando baixado da internet. Serve pro teste local,
+      # nao pra distribuir.
+      - name: Assinar
+        env:
+          P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+          SIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${P12_BASE64:-}" ]; then
+            echo "::warning::MACOS_DEVELOPER_ID_P12 ausente — assinando AD-HOC. O binario roda em Apple Silicon, mas NAO passa no Gatekeeper: nao distribua este artifact pra cliente."
+            codesign --force --sign - acessofast-agent
+          else
+            # Keychain temporario: a chave privada nao pode encostar no chaveiro
+            # padrao do runner nem sobreviver ao job.
+            KEYCHAIN="$RUNNER_TEMP/assinatura.keychain-db"
+            KEYCHAIN_PW="$(uuidgen)"
+            security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+            security set-keychain-settings -lut 900 "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+
+            echo "$P12_BASE64" | openssl base64 -d -A -out "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+              -P "$P12_PASSWORD" -T /usr/bin/codesign
+            rm -f "$RUNNER_TEMP/cert.p12"
+            # Sem isto o codesign para pedindo senha do chaveiro — e num runner sem
+            # ninguem pra responder, o job trava ate o timeout.
+            security set-key-partition-list -S apple-tool:,apple: \
+              -s -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+            security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+            IDENT="${SIGN_IDENTITY:-Developer ID Application}"
+            echo "::notice::assinando com: $IDENT"
+            codesign --force --options runtime --timestamp \
+              --sign "$IDENT" acessofast-agent
+          fi
+
+          codesign --verify --verbose=2 acessofast-agent
+
+      # Guarda equivalente a do build Windows (que confere o header MZ): garante que
+      # saiu Mach-O universal com as duas arquiteturas, e nao um binario de uma so
+      # por o lipo ter falhado silenciosamente.
+      - name: Sanidade — Mach-O universal com as duas arquiteturas?
+        run: |
+          set -euo pipefail
+          info="$(lipo -info acessofast-agent)"
+          echo "$info"
+          for arch in arm64 x86_64; do
+            case "$info" in
+              *"$arch"*) ;;
+              *) echo "::error::binario sem a arquitetura $arch"; exit 1 ;;
+            esac
+          done
+          file acessofast-agent | grep -q "Mach-O" || {
+            echo "::error::saida nao e Mach-O"; exit 1; }
+          echo "OK: universal (arm64 + x86_64)."
+
+      - name: Release assinado (auto-update)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          AGENT_UPDATE_SIGNING_KEY: ${{ secrets.AGENT_UPDATE_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AGENT_UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::warning::AGENT_UPDATE_SIGNING_KEY ausente — release do Mac nao publicado."
+            exit 0
+          fi
+          cp acessofast-agent acessofast-agent-darwin
+          SHA256="$(shasum -a 256 acessofast-agent-darwin | cut -d' ' -f1)"
+          SIG="$(go run ./tools/sign-manifest -version "${AGENT_VERSION}" -sha256 "${SHA256}")"
+          # O release e o mesmo do Windows (build-agent.yml), que pode chegar antes ou depois.
+          if ! gh release view "${AGENT_VERSION}" >/dev/null 2>&1; then
+            gh release create "${AGENT_VERSION}" \
+              --title "Agente ${AGENT_VERSION}" \
+              --notes "Build automatico de ${GITHUB_SHA}. Publicar no catalogo com o SQL do resumo do job. Este release NAO contem instalador." \
+              --latest=false \
+              || gh release view "${AGENT_VERSION}" >/dev/null
+          fi
+          gh release upload "${AGENT_VERSION}" acessofast-agent-darwin --clobber
+          URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${AGENT_VERSION}/acessofast-agent-darwin"
+          SQL_CATALOGO="insert into public.agent_releases (version, platform, url, sha256, signature, notes)
+          values ('${AGENT_VERSION}', 'darwin', '${URL}', '${SHA256}', '${SIG}', 'build de ${GITHUB_SHA} (Mac)');"
+          echo "::group::SQL para catalogar ${AGENT_VERSION} (Mac)"
+          echo "${SQL_CATALOGO}"
+          echo "::endgroup::"
+          {
+            echo "## Release ${AGENT_VERSION} (Mac) publicado"
+            echo
+            echo "Catalogar junto com a linha do Windows (nao instala em ninguem — quem instala e o alvo):"
+            echo
+            echo '```sql'
+            echo "${SQL_CATALOGO}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: acessofast-agent-macos-universal
+          path: acessofast-agent
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Resumo
+        run: |
+          {
+            echo "## Agente macOS ${AGENT_VERSION}"
+            echo
+            echo "Baixe em **Artifacts -> acessofast-agent-macos-universal** (no topo desta pagina)."
+            echo
+            echo "No push da main o binario tambem entra no release ${AGENT_VERSION} (auto-update do Mac)."
+          } >> "$GITHUB_STEP_SUMMARY"
