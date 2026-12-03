@@ -31,6 +31,7 @@ rm -f /Library/LaunchDaemons/br.com.acessofast.agent.plist \
 	/Library/LaunchDaemons/com.carriez.AcessoFast_service.plist \
 	/Library/LaunchAgents/com.carriez.AcessoFast_server.plist
 rm -rf /Applications/AcessoFast.app \
+	/Library/Logs/AcessoFast \
 	"/Library/Application Support/AcessoFast-marca" \
 	"/Library/Application Support/AcessoFast-pacote"
 pkgutil --forget br.com.acessofast.installer >/dev/null 2>&1 || true

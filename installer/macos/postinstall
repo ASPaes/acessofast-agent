@@ -71,6 +71,17 @@ mkdir -p "/Library/Application Support/AcessoFast-marca"
 chown root:wheel "/Library/Application Support/AcessoFast-marca"
 chmod 755 "/Library/Application Support/AcessoFast-marca"
 
+# Logs do servico root do app (StandardOutPath/StandardErrorPath do plist). Antes iam para
+# /tmp, onde qualquer usuario cria um link antes e faz o launchd, como root, escrever onde
+# ele quiser. A pasta tem de existir ANTES de carregar o servico. Link no lugar dela sai:
+# so diretorio de verdade, do root.
+LOGS="/Library/Logs/AcessoFast"
+[ -L "$LOGS" ] && rm -f "$LOGS"
+mkdir -p "$LOGS"
+chown root:wheel "$LOGS"
+chmod 755 "$LOGS"
+rm -f /tmp/acessofast_service.err /tmp/acessofast_service.out 2>/dev/null || true
+
 # ---------------------------------------------------------------------------
 # 2. Servicos do sistema (root)
 # ---------------------------------------------------------------------------

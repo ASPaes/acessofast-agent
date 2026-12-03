@@ -378,6 +378,13 @@ jobs:
           APPNAME=AcessoFast bash desktop/scripts/macos.sh assinar AcessoFast.app "$ID"
           codesign -dvv AcessoFast.app 2>&1 | grep -E "Authority|Identifier|TeamIdentifier" || true
           codesign -dvv AcessoFast.app 2>&1 | grep -q "Authority=AcessoFast" || { echo "::error::o app nao saiu assinado pelo certificado AcessoFast"; exit 1; }
+          # O agente do Mac so instala app que passa neste requisito (requisitoAssinaturaApp, em
+          # plat_darwin.go). Conferir aqui pega certificado ou identificador trocado ANTES de a
+          # frota inteira recusar a versao nova.
+          REQ="$(sed -n 's/^const requisitoAssinaturaApp = `\(.*\)`$/\1/p' agente/plat_darwin.go)"
+          [ -n "$REQ" ] || { echo "::error::requisitoAssinaturaApp nao encontrado em agente/plat_darwin.go"; exit 1; }
+          codesign --verify -R "=$REQ" AcessoFast.app || { echo "::error::o app assinado NAO passa no requisito do agente ($REQ)"; exit 1; }
+          echo "::notice::o app passa no requisito do agente: $REQ"
 
       - name: Compactar o universal
         run: |

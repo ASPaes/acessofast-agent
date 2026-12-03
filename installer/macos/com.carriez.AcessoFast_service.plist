@@ -39,9 +39,15 @@
     <true/>
     <key>WorkingDirectory</key>
     <string>/Applications/AcessoFast.app/Contents/MacOS/</string>
+    <!--
+      Fora do /tmp de proposito (o modelo do RustDesk usa /tmp/rustdesk_service.*). O launchd
+      abre estes arquivos COMO ROOT, e no /tmp qualquer usuario cria antes um link com o
+      mesmo nome: o root passaria a escrever onde ele quisesse, ou ele leria a saida do
+      servico. /Library/Logs/AcessoFast e do root e o postinstall cria antes de carregar.
+    -->
     <key>StandardErrorPath</key>
-    <string>/tmp/acessofast_service.err</string>
+    <string>/Library/Logs/AcessoFast/acessofast_service.err</string>
     <key>StandardOutPath</key>
-    <string>/tmp/acessofast_service.out</string>
+    <string>/Library/Logs/AcessoFast/acessofast_service.out</string>
 </dict>
 </plist>

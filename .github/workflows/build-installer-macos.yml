@@ -1,5 +1,5 @@
 name: Build AcessoFast Installer (macOS)
-run-name: "Instalador macOS — ${{ inputs.versao || '1.1.1' }}"
+run-name: "Instalador macOS — ${{ inputs.versao || '1.1.2' }}"
 
 # Monta o AcessoFast.pkg: o equivalente do AcessoFastSetup.exe para Mac.
 #
@@ -31,7 +31,7 @@ on:
       versao:
         description: "Versao do instalador do Mac (ex: 1.0.0)"
         required: true
-        default: "1.1.1"
+        default: "1.1.2"
         type: string
       app_run_id:
         description: "Run id do build-app-macos.yml. Vazio = ultimo bem-sucedido."
@@ -70,7 +70,7 @@ permissions:
   actions: read # o gh run download buscar o artifact do app
 
 env:
-  VERSAO: ${{ inputs.versao || '1.1.1' }}
+  VERSAO: ${{ inputs.versao || '1.1.2' }}
 
 jobs:
   # Decide se compila o app ou reaproveita os de uma execucao anterior. No push (a branch do Mac
