@@ -196,15 +196,20 @@ func parseMapaDePais(saidaPs string) map[uint32]uint32 {
 // citaAppleScript transforma um texto em literal de string do AppleScript.
 //
 // ISTO E FRONTEIRA DE CONFIANCA, nao formatacao. A mensagem do aviso vem do
-// SERVIDOR e vai para dentro de um script que roda como o usuario logado. Texto com
-// aspas nao escapadas FECHARIA o literal, e o que viesse depois seria executado
-// como codigo — e o macOS deixa o AppleScript chamar `do shell script`.
+// SERVIDOR e vai para dentro de um script na sessao do usuario logado — como ROOT: o
+// launchctl asuser troca a sessao, nao o usuario. Texto com aspas nao escapadas
+// FECHARIA o literal, e o que viesse depois seria executado como codigo — e o macOS
+// deixa o AppleScript chamar `do shell script`.
 //
-// A ordem importa: a barra invertida primeiro, senao a escapada da aspa seria
-// escapada de novo e o literal quebraria de outro jeito. Quebra de linha vira a
-// sequencia \n, porque literal do AppleScript nao aceita linha crua no meio.
+// A ordem importa: a barra invertida primeiro (dobrada), senao a escapada da aspa
+// seria escapada de novo e o literal quebraria de outro jeito. Sem dobrar, uma barra
+// do texto antes de uma aspa escapa a barra da escapada, e a aspa fecha o literal:
+// `\" & (do shell script (character id {105, 100})) --` rodava o comando (o teste
+// tem o caso). A barra vai em hexadecimal (0x5c) de proposito: escrita como literal,
+// a dobrada ja se perdeu uma vez sem ninguem ver. Quebra de linha vira a sequencia
+// \n, porque literal do AppleScript nao aceita linha crua no meio.
 func citaAppleScript(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\`)
+	s = strings.ReplaceAll(s, "\x5c", "\x5c\x5c")
 	s = strings.ReplaceAll(s, `"`, `\"`)
 	s = strings.ReplaceAll(s, "\r\n", `\n`)
 	s = strings.ReplaceAll(s, "\n", `\n`)

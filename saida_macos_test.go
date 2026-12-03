@@ -297,8 +297,9 @@ func TestParseMapaDePaisIgnoraLixo(t *testing.T) {
 }
 
 // FRONTEIRA DE CONFIANCA, nao formatacao. A mensagem do aviso vem do SERVIDOR e
-// termina dentro de um script que roda como o usuario logado. Aspa nao escapada
-// fecharia o literal e o resto seria executado — e o AppleScript chama shell.
+// termina dentro de um script AppleScript; o launchctl asuser so troca a sessao, o
+// processo continua ROOT. Aspa que fecha o literal deixa o resto ser executado — e o
+// AppleScript chama shell (`do shell script`).
 func TestCitaAppleScriptNaoDeixaEscaparDoLiteral(t *testing.T) {
 	casos := []struct {
 		nome     string
@@ -307,7 +308,9 @@ func TestCitaAppleScriptNaoDeixaEscaparDoLiteral(t *testing.T) {
 	}{
 		{"texto simples", "Atualize o AcessoFast", `"Atualize o AcessoFast"`},
 		{"com aspas", `diga "ola"`, `"diga \"ola\""`},
-		{"com barra invertida", `C:\temp`, `"C:\temp"`},
+		// Barra invertida sem dobrar nao e so cosmetica: no AppleScript "C:\temp" vira
+		// C:<tab>emp, e uma barra antes de aspa ESCAPA a escapada (ver o caso abaixo).
+		{"com barra invertida", `C:\temp`, `"C:` + barras2 + `temp"`},
 		{"quebra de linha", "linha1\nlinha2", `"linha1\nlinha2"`},
 		{"crlf", "a\r\nb", `"a\nb"`},
 		{
@@ -316,27 +319,69 @@ func TestCitaAppleScriptNaoDeixaEscaparDoLiteral(t *testing.T) {
 			`x" & (do shell script "id") & "`,
 			`"x\" & (do shell script \"id\") & \""`,
 		},
+		{
+			// A injecao que passava: a barra do atacante + a barra da escapada viram
+			// uma barra literal, a aspa fecha o literal, o comando nao usa aspas
+			// (character id) e o "--" comenta o resto da linha, inclusive a aspa final.
+			"injecao com barra antes da aspa",
+			`\" & (do shell script (character id {105, 100})) --`,
+			`"\\\" & (do shell script (character id {105, 100})) --"`,
+		},
 	}
 	for _, c := range casos {
-		if got := citaAppleScript(c.entrada); got != c.esperado {
+		got := citaAppleScript(c.entrada)
+		if got != c.esperado {
 			t.Errorf("%s:\n  citaAppleScript(%q)\n  =      %s\n  espera %s", c.nome, c.entrada, got, c.esperado)
 		}
-	}
-
-	// Invariante que resume tudo: fora das pontas, nao pode existir aspa sem a
-	// barra invertida na frente.
-	// barraInvertida como string crua: escrever '\\' num literal e justamente o que
-	// se erra sem perceber, e este teste existe pra pegar erro de escape.
-	const barraInvertida = `\`
-
-	saida := citaAppleScript(`a"b` + barraInvertida + `"c`)
-	meio := saida[1 : len(saida)-1]
-	for i := 0; i < len(meio); i++ {
-		if meio[i] == '"' && (i == 0 || meio[i-1] != barraInvertida[0]) {
-			t.Fatalf("aspa sem escape na posicao %d de %s", i, saida)
+		if fim := fimDoLiteralAppleScript(got); fim != len(got)-1 {
+			t.Errorf("%s: o literal %s termina na posicao %d, nao no fim (%d): o resto viraria codigo", c.nome, got, fim, len(got)-1)
 		}
 	}
 
+	// Invariante que resume tudo: qualquer mistura de aspas, barras e quebras de linha
+	// tem que dar UM literal que so termina na ultima aspa. Checar so "toda aspa tem
+	// barra antes" nao basta: em \\" a barra antes da aspa e ela mesma escapada.
+	pedacos := []string{`"`, `\`, "\n", "\r", "a", ` `, `--`}
+	var gera func(prefixo string, n int)
+	gera = func(prefixo string, n int) {
+		if n == 0 {
+			saida := citaAppleScript(prefixo)
+			if fim := fimDoLiteralAppleScript(saida); fim != len(saida)-1 {
+				t.Fatalf("citaAppleScript(%q) = %s escapa do literal na posicao %d", prefixo, saida, fim)
+			}
+			return
+		}
+		for _, p := range pedacos {
+			gera(prefixo+p, n-1)
+		}
+	}
+	gera("", 5)
+}
+
+// barra e barras2 por codigo, nao por literal: '\\' e `\\` sao justamente o que se
+// erra (ou se perde copiando) sem perceber — foi assim que citaAppleScript deixou de
+// dobrar a barra.
+const (
+	barra   = byte(0x5c)
+	barras2 = string(barra) + string(barra)
+)
+
+// fimDoLiteralAppleScript le s como o AppleScript le um literal de texto: abre na aspa
+// da posicao 0, barra invertida consome o caractere seguinte, a primeira aspa sem
+// escape fecha. Devolve a posicao dessa aspa (-1 se nao abre ou nao fecha).
+func fimDoLiteralAppleScript(s string) int {
+	if len(s) == 0 || s[0] != '"' {
+		return -1
+	}
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case barra:
+			i++
+		case '"':
+			return i
+		}
+	}
+	return -1
 }
 
 // A atualizacao do app so pode rodar sem acesso aberto em NENHUM sentido. A janela do app
