@@ -56,6 +56,10 @@ permissions:
 env:
   # ---------------- Identidade AcessoFast (igual ao build-client.yml) ---------
   appname: "AcessoFast"
+  # Identificador do bundle: NOSSO, nao o do RustDesk. No macOS e ele que amarra
+  # as permissoes de Gravacao de Tela e Acessibilidade — herdar com.carriez.rustdesk
+  # faria a permissao concedida a um valer pro outro, ou nenhuma valer.
+  bundleid: "br.com.acessofast.client"
   compname: "AcessoFast"
 
   # ---------------- Plano de dados: relay proprio -----------------------------
@@ -219,7 +223,7 @@ jobs:
         shell: bash
         run: |
           cd "$(dirname "$(which flutter)")"
-          sed -i -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
+          sed -i "" -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@v1
@@ -251,14 +255,13 @@ jobs:
       # PATCHES AcessoFast — os mesmos do build-client.yml
       # ---------------------------------------------------------------------
       - name: Identidade — nome do app e da empresa
-        continue-on-error: true
         shell: bash
         run: |
-          sed -i -e 's|description = "RustDesk Remote Desktop"|description = "${{ env.appname }}"|' ./Cargo.toml
+          sed -i "" -e 's|description = "RustDesk Remote Desktop"|description = "${{ env.appname }}"|' ./Cargo.toml
           # Textos da interface. O powered_by_me leva o nome da EMPRESA; o resto, o do app.
-          find ./src/lang -name "*.rs" -exec sed -i '/powered_by_me/s|RustDesk|${{ env.compname }}|g' {} \;
-          find ./src/lang -name "*.rs" -exec sed -i -e 's|RustDesk|${{ env.appname }}|' {} \;
-          sed -i -e 's|Purslane Tech Pte. Ltd.|${{ env.compname }}|' ./flutter/lib/desktop/pages/desktop_setting_page.dart
+          find ./src/lang -name "*.rs" -exec sed -i "" '/powered_by_me/s|RustDesk|${{ env.compname }}|g' {} \;
+          find ./src/lang -name "*.rs" -exec sed -i "" -e 's|RustDesk|${{ env.appname }}|' {} \;
+          sed -i "" -e 's|Purslane Tech Pte. Ltd.|${{ env.compname }}|' ./flutter/lib/desktop/pages/desktop_setting_page.dart
 
       # A identidade do macOS nao esta em nenhum arquivo que o build Windows toca.
       # PRODUCT_NAME e o que faz o bundle sair AcessoFast.app e instalar em
@@ -274,21 +277,113 @@ jobs:
         run: |
           set -euo pipefail
           x=./flutter/macos/Runner/Configs/AppInfo.xcconfig
-          sed -i -e 's|^PRODUCT_NAME = .*|PRODUCT_NAME = ${{ env.appname }}|' "$x"
-          sed -i -e 's|^PRODUCT_BUNDLE_IDENTIFIER = .*|PRODUCT_BUNDLE_IDENTIFIER = br.com.acessofast.client|' "$x"
-          sed -i -e 's|Purslane Tech Pte. Ltd.|${{ env.compname }}|' "$x"
+          sed -i '' -e 's|^PRODUCT_NAME = .*|PRODUCT_NAME = ${{ env.appname }}|' "$x"
+          sed -i '' -e 's|^PRODUCT_BUNDLE_IDENTIFIER = .*|PRODUCT_BUNDLE_IDENTIFIER = ${{ env.bundleid }}|' "$x"
+          sed -i '' -e 's|Purslane Tech Pte. Ltd.|${{ env.compname }}|' "$x"
+
+          # O xcconfig NAO basta para o identificador: o project.pbxproj declara
+          # PRODUCT_BUNDLE_IDENTIFIER direto, e ajuste no .pbxproj vence o do
+          # xcconfig. Provado na primeira execucao — o bundle saiu AcessoFast.app
+          # (PRODUCT_NAME pegou) mas com id com.carriez.rustdesk (o outro nao).
+          p=./flutter/macos/Runner.xcodeproj/project.pbxproj
+          if ! grep -q "PRODUCT_BUNDLE_IDENTIFIER = com.carriez.rustdesk;" "$p"; then
+            echo "::error::PRODUCT_BUNDLE_IDENTIFIER nao encontrado no project.pbxproj — RustDesk mudou; revisar."
+            exit 1
+          fi
+          sed -i '' -e 's|PRODUCT_BUNDLE_IDENTIFIER = com.carriez.rustdesk;|PRODUCT_BUNDLE_IDENTIFIER = ${{ env.bundleid }};|g' "$p"
+
           # A secao de bundle do Cargo.toml alimenta o empacotador nativo.
-          sed -i -e 's|^name = "RustDesk"|name = "${{ env.appname }}"|' ./Cargo.toml
-          sed -i -e 's|^identifier = "com.carriez.rustdesk"|identifier = "br.com.acessofast.client"|' ./Cargo.toml
-          echo "--- AppInfo.xcconfig depois do patch:"; cat "$x"
+          sed -i '' -e 's|^name = "RustDesk"|name = "${{ env.appname }}"|' ./Cargo.toml
+          sed -i '' -e 's|^identifier = "com.carriez.rustdesk"|identifier = "${{ env.bundleid }}"|' ./Cargo.toml
+
+          echo "--- AppInfo.xcconfig:"; cat "$x"
+          echo "--- identificadores no project.pbxproj:"; grep -n "PRODUCT_BUNDLE_IDENTIFIER" "$p"
+
+      # O build.py copia o binario do SERVICO (o helper root, que e o que recebe as
+      # conexoes) para dentro do bundle — e tem "RustDesk.app" escrito na mao nesse
+      # caminho. Com o PRODUCT_NAME ja renomeando o bundle para AcessoFast.app, o cp
+      # aponta para uma pasta que nao existe e o build morre DEPOIS de 14 minutos,
+      # com o app pronto:
+      #
+      #   ✓ Built .../Release/AcessoFast.app (57.0MB)
+      #   cp: directory .../Release/RustDesk.app/Contents/MacOS does not exist
+      #
+      # A guarda e a mesma do patch de peer_id: se a linha mudar numa versao nova do
+      # RustDesk, abortar aqui e melhor do que entregar um bundle SEM o servico — que
+      # instala, abre, e simplesmente nao aceita conexao nenhuma.
+      - name: Corrigir o nome do bundle dentro do build.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          alvo='Release/RustDesk.app/Contents/MacOS/'
+          if ! grep -qF "$alvo" build.py; then
+            echo "::error::'$alvo' nao encontrado em build.py — RustDesk mudou o passo que instala o servico; revisar."
+            exit 1
+          fi
+          sed -i "" -e "s|Release/RustDesk.app/Contents/MacOS/|Release/${{ env.appname }}.app/Contents/MacOS/|g" build.py
+          echo "depois do patch:"; grep -n "Products/Release/.*\.app" build.py
+
+      # O ICONE. Sem este passo o app sai com o icone do RustDesk — foi o que
+      # aconteceu no primeiro .dmg, e e o tipo de erro que ninguem ve no log e todo
+      # cliente ve na tela.
+      #
+      # O projeto macOS do RustDesk NAO usa Assets.xcassets: o Info.plist declara
+      # CFBundleIconFile = AppIcon.icns e o arquivo mora em flutter/macos/Runner/.
+      # Entao nao adianta rodar o flutter_launcher_icons (que geraria um appiconset
+      # que ninguem le) — o que vale e substituir o .icns.
+      #
+      # O .icns e um pacote com varios tamanhos. O caminho canonico da Apple e montar
+      # um diretorio .iconset com os PNGs nomeados pela convencao e converter com o
+      # iconutil; sips e iconutil ja vem no macOS, sem instalar nada.
+      - name: Marca — icone do aplicativo
+        shell: bash
+        run: |
+          set -euo pipefail
+          origem="$AF_BRANDING/icon.png"
+          largura="$(sips -g pixelWidth "$origem" | awk '/pixelWidth/{print $2}')"
+          echo "::notice::arte de origem: ${largura}px"
+          if [ "${largura:-0}" -lt 1024 ]; then
+            echo "::warning::a arte tem ${largura}px e o macOS usa ate 1024 no Dock e no Finder — o sistema vai AMPLIAR, e o icone sai borrado nos tamanhos grandes."
+          fi
+
+          alvo=./flutter/macos/Runner/AppIcon.icns
+          if [ ! -f "$alvo" ]; then
+            echo "::error::$alvo nao existe — o RustDesk mudou onde guarda o icone do macOS. Revisar antes de publicar."
+            exit 1
+          fi
+          antes="$(shasum "$alvo" | cut -d" " -f1)"
+
+          # Os nomes NAO sao livres: o iconutil so aceita a convencao da Apple
+          # (icon_<lado>x<lado>[@2x].png), e um nome fora dela e ignorado em silencio.
+          conjunto="$RUNNER_TEMP/AcessoFast.iconset"
+          rm -rf "$conjunto"; mkdir -p "$conjunto"
+          for par in "16 16x16" "32 16x16@2x" "32 32x32" "64 32x32@2x" \
+                     "128 128x128" "256 128x128@2x" "256 256x256" "512 256x256@2x" \
+                     "512 512x512" "1024 512x512@2x"; do
+            px="${par%% *}"
+            nome="${par##* }"
+            sips -z "$px" "$px" "$origem" --out "$conjunto/icon_${nome}.png" >/dev/null
+          done
+          iconutil -c icns "$conjunto" -o "$alvo"
+
+          depois="$(shasum "$alvo" | cut -d" " -f1)"
+          if [ "$antes" = "$depois" ]; then
+            echo "::error::o AppIcon.icns nao mudou — o app sairia com o icone do RustDesk."
+            exit 1
+          fi
+          echo "::notice::AppIcon.icns regerado a partir da nossa arte"
+
+          # O icone da bandeja e do lado Rust, e sai de res/icon.png.
+          cp "$origem" ./res/icon.png
+          cp "$origem" ./res/mac-icon.png
 
       - name: Relay e chave (o cliente nao conecta em mais lugar nenhum)
         shell: bash
         run: |
           set -euo pipefail
-          sed -i -e 's|rs-ny.rustdesk.com|${{ env.server }}|' ./libs/hbb_common/src/config.rs
-          sed -i -e 's|OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=|${{ env.key }}|' ./libs/hbb_common/src/config.rs
-          sed -i -e 's|https://admin.rustdesk.com|${{ env.apiServer }}|' ./src/common.rs
+          sed -i "" -e 's|rs-ny.rustdesk.com|${{ env.server }}|' ./libs/hbb_common/src/config.rs
+          sed -i "" -e 's|OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=|${{ env.key }}|' ./libs/hbb_common/src/config.rs
+          sed -i "" -e 's|https://admin.rustdesk.com|${{ env.apiServer }}|' ./src/common.rs
           echo "conferindo que o relay entrou:"
           grep -n "${{ env.server }}" ./libs/hbb_common/src/config.rs | head -3
 
@@ -308,7 +403,7 @@ jobs:
           if grep -qF 'peer_id {}' "$f"; then
             echo "peer_id ja presente, pulando."
           else
-            sed -i -e 's|self.lr = lr.clone();|self.lr = lr.clone();\n        log::info!("#{} peer_id {}", self.inner.id, lr.my_id);|' "$f"
+            sed -i "" -e 's|self.lr = lr.clone();|self.lr = lr.clone();\n        log::info!("#{} peer_id {}", self.inner.id, lr.my_id);|' "$f"
           fi
           grep -n 'peer_id' "$f"
 
@@ -324,13 +419,28 @@ jobs:
           curl -fsSL -o removeSetupServerTip.diff https://raw.githubusercontent.com/bryangerlach/rdgen/refs/heads/master/.github/patches/removeSetupServerTip.diff
           git apply removeSetupServerTip.diff || echo "::warning::removeSetupServerTip nao aplicou (cosmetico, segue)"
 
+      # Mata o popup "nova versao disponivel" do RustDesk. Num cliente que nao tem
+      # canal de update proprio, esse aviso so confunde: manda o usuario procurar
+      # atualizacao que nao existe, com o nome de outro produto.
+      #
+      # O -i vazio nao e enfeite. No sed do BSD (macOS) o -i EXIGE o sufixo de backup
+      # logo depois; sem ele, o script vira sufixo e o arquivo vira comando —
+      # "sed: 1: ./src/common.rs: invalid command code .". Foi assim que este passo
+      # falhou CALADO na primeira execucao: continue-on-error engoliu o erro, o build
+      # ficou verde e o popup teria continuado no cliente.
+      #
+      # Por isso tambem sai o continue-on-error e entra uma conferencia: erro de
+      # sintaxe agora quebra, e patch que nao pegou vira aviso visivel.
       - name: removeNewVersionNotif
-        continue-on-error: true
         if: env.removeNewVersionNotif == 'true'
         shell: bash
         run: |
-          sed -i -e 's|updateUrl.isNotEmpty|false|' ./flutter/lib/desktop/pages/desktop_home_page.dart
-          sed -i '/let (request, url) =/,/Ok(())/{/Ok(())/!d}' ./src/common.rs
+          set -euo pipefail
+          sed -i "" -e 's|updateUrl.isNotEmpty|false|' ./flutter/lib/desktop/pages/desktop_home_page.dart
+          sed -i "" -e '/let (request, url) =/,/Ok(())/{/Ok(())/!d;}' ./src/common.rs
+          if grep -q "updateUrl.isNotEmpty" ./flutter/lib/desktop/pages/desktop_home_page.dart; then
+            echo "::warning::o patch do popup nao pegou no desktop_home_page.dart — o aviso de nova versao pode aparecer."
+          fi
 
       # ---------------------------------------------------------------------
       # Build
@@ -339,10 +449,10 @@ jobs:
         run: |
           if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
             MIN_MACOS_VERSION="12.3"
-            sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
-            sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
-            sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
-            sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+            sed -i "" -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+            sed -i "" -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+            sed -i "" -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+            sed -i "" -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
           fi
           ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra }}
 
@@ -363,6 +473,80 @@ jobs:
           echo "bundle: $app"
           echo -n "${{ env.custom }}" > "$app/Contents/MacOS/custom_.txt"
           echo "APP_BUNDLE=$app" >> "$GITHUB_ENV"
+
+      # A IMAGEM QUE APARECE DENTRO DO APP (barra lateral).
+      #
+      # O alvo e assets/icon.svg — nao existe logo.png nesta versao do RustDesk. E o
+      # mesmo alvo do build Windows (passo "icon stuff").
+      #
+      # POR QUE NAO USAMOS O ImageMagick, como o Windows faz: ao escrever um .svg, o
+      # magick do macOS tenta VETORIZAR a imagem e chama o potrace, que nao existe no
+      # runner — "delegate failed potrace". No Windows o build dele embute o raster e
+      # por isso funciona la. Instalar o potrace seria pior: ele traca em preto e
+      # branco, e nossa marca perderia as cores.
+      #
+      # Entao montamos o SVG na mao: um invólucro com o PNG embutido em base64. E
+      # exatamente o que o ImageMagick produz no Windows, sem depender de ferramenta
+      # nenhuma — nem de delegate que pode faltar no proximo runner.
+      #
+      # Tem que ser aqui: depois do build (o arquivo so existe entao) e ANTES da
+      # assinatura, porque assinar sela o bundle.
+      - name: Marca — imagem dentro do aplicativo
+        shell: bash
+        run: |
+          set -euo pipefail
+          destino="$APP_BUNDLE/Contents/Frameworks/App.framework/Resources/flutter_assets/assets/icon.svg"
+          if [ ! -f "$destino" ]; then
+            echo "::error::nao achei $destino — o RustDesk mudou onde guarda a marca da interface; revisar antes de publicar."
+            exit 1
+          fi
+          antes="$(shasum "$destino" | cut -d" " -f1)"
+
+          L="$(sips -g pixelWidth  ./res/icon.png | awk '/pixelWidth/{print $2}')"
+          A="$(sips -g pixelHeight ./res/icon.png | awk '/pixelHeight/{print $2}')"
+          B64="$(base64 < ./res/icon.png | tr -d '\n')"
+
+          {
+            printf '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
+            printf ' width="%s" height="%s" viewBox="0 0 %s %s">' "$L" "$A" "$L" "$A"
+            printf '<image width="%s" height="%s" xlink:href="data:image/png;base64,%s"/>' "$L" "$A" "$B64"
+            printf '</svg>'
+          } > "$destino"
+
+          depois="$(shasum "$destino" | cut -d" " -f1)"
+          if [ "$antes" = "$depois" ]; then
+            echo "::error::o icon.svg nao mudou — a interface sairia com a marca do RustDesk."
+            exit 1
+          fi
+          echo "::notice::marca da interface substituida ($(stat -f%z "$destino") bytes, imagem ${L}x${A})"
+
+      # SEM ESTE PASSO O APP NAO ABRE. Provado em Mac real (27/08):
+      #
+      #   dyld: Library not loaded: @rpath/FlutterMacOS.framework/.../FlutterMacOS
+      #   Reason: code signature not valid for use in process: mapping process and
+      #           mapped file (non-platform) have different Team IDs
+      #
+      # O FlutterMacOS.framework vem de fabrica assinado pelo Google, com Team ID
+      # proprio. O executavel principal, que o Xcode assina em ad-hoc quando nao ha
+      # certificado, nao tem Team ID nenhum. Em Apple Silicon o dyld recusa carregar
+      # biblioteca cujo Team ID nao bate com o do processo — e o app morre antes de
+      # desenhar a janela.
+      #
+      # A ORDEM IMPORTA, e vai continuar importando quando o certificado chegar:
+      # assinar SELA o conteudo do bundle, entao qualquer arquivo colocado depois (o
+      # custom_.txt, por exemplo) invalida a assinatura. Por isso a assinatura vem
+      # depois do custom_.txt, nunca antes.
+      #
+      # Com Developer ID este passo troca o "-" pela identidade e ganha
+      # --options runtime. O --deep sai de cena la: para distribuicao a Apple exige
+      # assinar de dentro pra fora. Em ad-hoc, para teste nosso, ele basta.
+      - name: Assinar o bundle (ad-hoc — e o que faz o app abrir)
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign --force --deep --sign - "$APP_BUNDLE"
+          codesign --verify --deep --verbose=2 "$APP_BUNDLE" 2>&1 | tail -3
+          echo "::notice::bundle reassinado em ad-hoc — abre na maquina, mas NAO passa no Gatekeeper de quem baixa"
 
       # Este passo existe pra responder, SEM precisar de um Mac na mao, as perguntas
       # que ainda estao abertas no plat_darwin.go. Sai como anotacao (::notice::)
@@ -399,7 +583,7 @@ jobs:
           app="$APP_BUNDLE"; nome="$(basename "$app")"
           CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
           # O create-dmg desiste de desmontar a imagem cedo demais em runner ocupado.
-          sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          sed -i "" -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
           create-dmg --icon "$nome" 200 190 --hide-extension "$nome" \
             --window-size 800 400 --app-drop-link 600 185 \
             "AcessoFastClient-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg" "$app"

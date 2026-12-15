@@ -31,9 +31,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 const (
@@ -47,24 +44,13 @@ const (
 	// avisos novos — e sem este freio viraria uma fila de pop-ups, que e o
 	// caminho mais curto para o aviso ser ignorado.
 	avisoIntervaloMin = 15 * time.Minute
-
-	// MB_OK | MB_ICONWARNING | MB_SETFOREGROUND: um botao, icone de atencao, e a
-	// janela vem para a frente. O operador esta olhando a sessao remota em tela
-	// cheia; sem SETFOREGROUND o aviso nasceria atras dela.
-	mbEstilo = 0x00000000 | 0x00000030 | 0x00010000
 )
 
 var (
-	wtsapi32           = windows.NewLazySystemDLL("wtsapi32.dll")
-	procWTSSendMessage = wtsapi32.NewProc("WTSSendMessageW")
-
 	avisoMu      sync.Mutex
 	avisoUltimo  time.Time
 	avisoUltimoT string // titulo do ultimo mostrado, para nao repetir o mesmo
 )
-
-// WTS_CURRENT_SERVER_HANDLE é 0 — a maquina local.
-const wtsCurrentServer = 0
 
 // mostraAviso poe o recado na sessao interativa. Nao bloqueia o worker: a API
 // espera o OK do usuario ate o timeout, e o presence nao pode ficar parado
@@ -88,50 +74,18 @@ func mostraAviso(a *avisoServidor) {
 		titulo = "AcessoFast"
 	}
 
-	// Anuncio com criativo: desenha uma JANELA do AcessoFast com a imagem, na
-	// sessao do usuario (anuncio_lanca_windows.go). So se conseguir lancar; se
-	// qualquer passo falhar, cai no WTSSendMessage de texto abaixo — a mesma
-	// mensagem, sem imagem. Assim o momento "esgotado" nunca fica mudo.
+	// Anuncio com criativo: no Windows desenha uma JANELA do AcessoFast com a
+	// imagem, na sessao do usuario (anuncio_lanca_windows.go). So se conseguir
+	// lancar; se qualquer passo falhar — ou no macOS, que ainda nao tem essa
+	// janela —, cai no aviso de texto abaixo: a mesma mensagem, sem imagem.
+	// Assim o momento "esgotado" nunca fica mudo.
 	if strings.TrimSpace(a.ImageURL) != "" && lancaAnuncioNaSessao(a) {
 		return
 	}
 
-	go func() {
-		sessao := windows.WTSGetActiveConsoleSessionId()
-		if sessao == 0xFFFFFFFF {
-			// Ninguem logado no console (tela de bloqueio, ou maquina sem sessao).
-			// O aviso volta no proximo presence: a supressao de 15 min expira
-			// sozinha e o servidor so marca como entregue o que ja devolveu.
-			logln("aviso nao exibido: nenhuma sessao interativa no momento")
-			return
-		}
-
-		// UTF16FromString devolve o slice COM o terminador; o tamanho pedido pela
-		// API e em bytes e SEM ele, dai o -1 antes de dobrar.
-		tit, e1 := windows.UTF16FromString(titulo)
-		msg, e2 := windows.UTF16FromString(a.Mensagem)
-		if e1 != nil || e2 != nil {
-			logln("aviso nao exibido: texto invalido")
-			return
-		}
-
-		var resposta uint32
-		ret, _, errno := procWTSSendMessage.Call(
-			uintptr(wtsCurrentServer),
-			uintptr(sessao),
-			uintptr(unsafe.Pointer(&tit[0])),
-			uintptr((len(tit)-1)*2),
-			uintptr(unsafe.Pointer(&msg[0])),
-			uintptr((len(msg)-1)*2),
-			uintptr(mbEstilo),
-			uintptr(int(avisoTempoTela.Seconds())),
-			uintptr(unsafe.Pointer(&resposta)),
-			0, // bWait = FALSE: nao trava esperando o clique
-		)
-		if ret == 0 {
-			logln("aviso NAO exibido (WTSSendMessage): %v", errno)
-			return
-		}
-		logln("aviso exibido na tela (sessao %d): %s", sessao, titulo)
-	}()
+	// A ENTREGA e por plataforma: no Windows, WTSSendMessage na sessao interativa;
+	// no macOS, um dialogo pela sessao grafica do usuario. Em goroutine porque as
+	// duas esperam o OK do usuario ate o timeout, e o presence nao pode ficar parado
+	// esperando alguem clicar.
+	go entregaAviso(titulo, a.Mensagem)
 }

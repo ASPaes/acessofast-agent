@@ -26,15 +26,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 )
-
-var marcaDir = baseDir + `\marca`
 
 const (
 	marcaArquivo  = "marca.json"
@@ -62,22 +59,16 @@ type marcaLocal struct {
 
 var marcaPastaPronta sync.Once
 
-// preparaPastaMarca cria marcaDir com a tranca do baseDir mais leitura para Users. SIDs, nao
-// nomes, pelo mesmo motivo do hardenDir: em Windows pt-BR "Users" se chama "Usuarios".
+// preparaPastaMarca cria marcaDir: so o servico grava, qualquer usuario le. A pasta e a
+// tranca sao por plataforma (marcaDir e trancaPastaMarca, em plat_windows.go / plat_darwin.go).
 func preparaPastaMarca() {
 	marcaPastaPronta.Do(func() {
 		if err := os.MkdirAll(marcaDir, 0o755); err != nil {
 			logln("marca: nao criou %s: %v", marcaDir, err)
 			return
 		}
-		cmd := exec.Command("icacls", marcaDir,
-			"/inheritance:r",
-			"/grant:r", "*S-1-5-18:(OI)(CI)F",
-			"/grant:r", "*S-1-5-32-544:(OI)(CI)F",
-			"/grant:r", "*S-1-5-32-545:(OI)(CI)RX",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			logln("marca: icacls falhou: %v — %s", err, strings.TrimSpace(string(out)))
+		if err := trancaPastaMarca(marcaDir); err != nil {
+			logln("marca: %v", err)
 		}
 	})
 }

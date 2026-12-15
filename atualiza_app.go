@@ -15,8 +15,9 @@
 // A assinatura usa a MESMA chave do agente mas outro prefixo ("acessofast-client:v1:"): uma
 // assinatura de release do agente nao vale como release do app, e vice-versa.
 //
-// Instalar = rodar o executavel unico do app com --silent-install, como o instalador de
-// producao faz. Por cima do AcessoFast instalado, o RustDesk para o servico, troca a pasta
+// Instalar e por plataforma (instalaApp): no Windows, rodar o executavel unico do app com
+// --silent-install, como o instalador de producao faz; no Mac, trocar o AcessoFast.app de
+// /Applications pelo do .zip (plat_darwin.go). Por cima do AcessoFast instalado, o RustDesk para o servico, troca a pasta
 // de Program Files e sobe o servico de novo; a config (ID, senha) mora em outra pasta e nao
 // e tocada. Testado em 01/10/2026 no PC do Ryan: ID 307871329 antes e depois, servico de
 // volta em 10s, agente seguiu matriculado.
@@ -27,8 +28,8 @@
 package main
 
 import (
+	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -129,6 +130,13 @@ func acessoEmAndamento() string {
 	return ""
 }
 
+// errAdiado: a instalacao parou antes de mexer em qualquer coisa porque um acesso remoto
+// comecou no meio do caminho (instalaApp do Mac confere de novo logo antes de parar o app).
+// Nao e falha: nao gasta tentativa.
+type errAdiado struct{ motivo string }
+
+func (e errAdiado) Error() string { return "adiado (" + e.motivo + ")" }
+
 // pegaAtualizacaoDoApp entrega (e limpa) o bloco recebido no presence.
 func pegaAtualizacaoDoApp() *updateInfo {
 	u := appUpdatePendente
@@ -143,8 +151,28 @@ func aplicaAtualizacaoDoApp(u *updateInfo) {
 	if u == nil {
 		return
 	}
+	if !appAutoUpdate {
+		// macOS: ver appAutoUpdate em plat_darwin.go. Loga uma vez por versao oferecida.
+		if appUpdateTries[u.Version] == 0 {
+			logln("app %s: oferecido, mas este sistema ainda nao instala o app pelo agente (ignorado)", u.Version)
+			appUpdateTries[u.Version] = updateMaxTries
+		}
+		return
+	}
 	atual := versaoDoApp()
 	if motivo := motivoPularApp(u, atual, appUpdateAplicado, appUpdateTries[u.Version]); motivo != "" {
+		return
+	}
+
+	// O agente acabou de trocar o proprio binario e tem um restart agendado (~2 min,
+	// agendaRestart). A instalacao do app leva minutos e cairia no meio desse restart: no
+	// Mac, um kill entre parar e subir os servicos deixa o app em bootout, e um kill entre
+	// as duas renomeacoes deixa /Applications sem o app. O agente novo instala no proximo
+	// presence, com o caminho livre.
+	if updateAplicado != "" {
+		if appUpdateTries[u.Version] == 0 {
+			logln("app %s: adiado (o agente %s reinicia antes)", u.Version, updateAplicado)
+		}
 		return
 	}
 
@@ -166,24 +194,37 @@ func aplicaAtualizacaoDoApp(u *updateInfo) {
 	}
 	logln("app %s: assinatura confere, baixando de %s (instalado: %s)", u.Version, u.URL, atual)
 
-	verificado, err := baixaEConfereComo(u, "acessofast-app-"+u.Version+".exe")
+	verificado, err := baixaEConfereComo(u, "acessofast-app-"+u.Version+appPacoteSufixo)
 	if err != nil {
 		logln("app %s falhou no download/hash: %v (tentativa %d/%d)",
 			u.Version, err, appUpdateTries[u.Version], updateMaxTries)
+		return
+	}
+	// O pacote so serve para esta instalacao: sem isto cada versao deixava o seu (o .zip do
+	// Mac tem dezenas de MB) no updateDir para sempre. No Windows o instalador pode ainda estar
+	// rodando quando chegamos aqui; a remocao falha calada e a limpeza da subida pega depois.
+	defer os.Remove(verificado)
+
+	// A conferencia de acesso la de cima ficou para tras: o download pode levar minutos
+	// (timeout de 10), e um tecnico que abriu acesso nesse meio-tempo seria derrubado pela
+	// instalacao. Confere de novo. Adiar aqui nao conta como tentativa falha.
+	if motivo := acessoEmAndamento(); motivo != "" {
+		appUpdateTries[u.Version]--
+		logln("app %s: adiado depois do download (%s)", u.Version, motivo)
 		return
 	}
 
 	exe, _ := findRustDeskExe()
 	idAntes := rustdeskID
 
-	// --silent-install nao retorna sozinho (o instalador de producao tambem so espera e
-	// confere): dispara, nao espera o processo, e confere o resultado.
-	cmd := exec.Command(verificado, "--silent-install")
-	if err := cmd.Start(); err != nil {
-		logln("app %s: nao consegui iniciar o instalador: %v", u.Version, err)
+	if err := instalaApp(verificado, u.Version); err != nil {
+		var adiado errAdiado
+		if errors.As(err, &adiado) {
+			appUpdateTries[u.Version]--
+		}
+		logln("app %s: %v (tentativa %d/%d)", u.Version, err, appUpdateTries[u.Version], updateMaxTries)
 		return
 	}
-	go func() { _ = cmd.Wait() }()
 	logln("app %s: instalando por cima de %s", u.Version, atual)
 
 	ok := false

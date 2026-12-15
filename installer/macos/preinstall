@@ -1,0 +1,30 @@
+#!/bin/sh
+# AcessoFast — pre-instalacao do .pkg (macOS).
+#
+# Numa REINSTALACAO (ou atualizacao por cima), os servicos da versao anterior estao rodando
+# com os arquivos que o .pkg vai trocar. Para tudo antes da copia; o postinstall sobe de novo.
+# Numa instalacao nova nada disto existe, e cada passo so falha calado.
+#
+# Igual ao instalador do Windows: quem estiver acessando este Mac pela versao antiga cai, e
+# volta assim que o postinstall subir os servicos.
+#
+# PRECISA terminar com exit 0: qualquer outro codigo aborta a instalacao.
+
+set -u
+echo "AcessoFast: pre-instalacao iniciada"
+
+for LABEL in br.com.acessofast.agent com.carriez.AcessoFast_service; do
+	launchctl bootout "system/$LABEL" 2>/dev/null && echo "AcessoFast: $LABEL parado" || true
+done
+
+UID_CONSOLE="$(stat -f %u /dev/console 2>/dev/null || echo 0)"
+if [ "$UID_CONSOLE" != "0" ]; then
+	launchctl asuser "$UID_CONSOLE" launchctl bootout "gui/$UID_CONSOLE/com.carriez.AcessoFast_server" 2>/dev/null || true
+fi
+
+# A janela do app, se estiver aberta, segura o bundle antigo.
+pkill -x AcessoFast 2>/dev/null || true
+pkill -f "/Applications/AcessoFast.app/Contents/MacOS/service" 2>/dev/null || true
+
+echo "AcessoFast: pre-instalacao concluida"
+exit 0

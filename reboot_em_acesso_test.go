@@ -11,11 +11,17 @@ import (
 // testes deste arquivo: todo teste que simula um login (peer_id, conexao longa) passa
 // por marcaAutenticada, que grava o hold. Sem isto, rodar a suite numa maquina com o
 // agente instalado escreveria em C:\ProgramData\AcessoFast e seguraria a senha dela.
+//
+// holdFileReal guarda o caminho de producao para o teste de caminhos por plataforma
+// (plat_*_test.go), que confere o valor que a frota instalada tem no disco.
+var holdFileReal string
+
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "acessofast-hold")
 	if err != nil {
 		panic(err)
 	}
+	holdFileReal = holdFile
 	holdFile = filepath.Join(dir, "hold.until")
 	code := m.Run()
 	os.RemoveAll(dir)

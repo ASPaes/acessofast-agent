@@ -1,0 +1,443 @@
+name: Build AcessoFast App (macOS)
+run-name: "App AcessoFast macOS — ${{ inputs.ref }} (${{ inputs.arquiteturas }})"
+
+# Compila o APP NOVO do AcessoFast (a interface propria, a mesma do Windows) para o Mac.
+#
+# O codigo da interface mora no repo PRIVADO acessofast-desktop. O build roda AQUI, no repo
+# publico, porque runner de Mac e gratuito em repo publico e custa 10x os minutos num privado.
+# O checkout do privado usa a deploy key SOMENTE LEITURA do segredo DESKTOP_DEPLOY_KEY
+# (criada em 02/12/2026 com autorizacao do Ryan; apagar em acessofast-desktop > Settings >
+# Deploy keys desliga este workflow e nada mais).
+#
+# O QUE ACONTECE, na mesma ordem do build do Windows (feito na maquina do Ryan):
+#   1. RustDesk na versao fixada em versao-rustdesk.txt;
+#   2. scripts/preparar.sh do acessofast-desktop: marca, servidor, patches, interface nova —
+#      o MESMO script do Windows (com o sed e o base64 do GNU, instalados pelo brew);
+#   3. scripts/macos.sh preparar: identidade do bundle, icone .icns, APP_NAME;
+#   4. build.py --flutter;
+#   5. scripts/macos.sh montar: custom_.txt em Contents/Resources, versao, conferencias,
+#      assinatura ad-hoc.
+#
+# Sai um .zip por processador e, juntando os dois, o app UNIVERSAL (Apple Silicon + Intel)
+# assinado com o certificado do AcessoFast (segredo MACOS_APP_P12, criado em 02/12/2026). E o
+# universal que vai no .pkg e no auto-update. Sempre o MESMO certificado: e ele que faz o Mac
+# reconhecer cada versao nova como o mesmo app e manter Gravacao de Tela e Acessibilidade.
+# Nao e certificado da Apple: o "Abrir Mesmo Assim" da primeira instalacao continua.
+#
+# PUBLICAR (auto-update): com "publicar", o .zip universal entra no release app-<versao> (o
+# mesmo do .exe do Windows, quando a versao e a mesma) e o resumo traz o SQL do client_releases
+# com platform 'darwin'. O publicar-app.sh do acessofast-desktop dispara isto sozinho depois do
+# release do Windows, com a MESMA versao e o MESMO commit.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch ou commit do acessofast-desktop"
+        required: true
+        default: "feat/macos"
+        type: string
+      arquiteturas:
+        description: "Quais Macs atender"
+        required: true
+        default: "ambos"
+        type: choice
+        options:
+          - ambos
+          - arm64
+          - intel
+      versao:
+        description: "Versao do app (AAAA.MM.DD-sha7), a MESMA do Windows. Vazio = data de hoje + commit."
+        required: false
+        default: ""
+        type: string
+      publicar:
+        description: "Publicar no release app-<versao> e gerar o SQL do catalogo (auto-update)"
+        required: true
+        default: false
+        type: boolean
+  # Chamado pelo build-installer-macos.yml, que compila o app e monta o .pkg na mesma execucao.
+  workflow_call:
+    inputs:
+      ref:
+        required: false
+        default: "feat/macos"
+        type: string
+      arquiteturas:
+        required: false
+        default: "ambos"
+        type: string
+      versao:
+        required: false
+        default: ""
+        type: string
+      publicar:
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write # o release app-<versao>, so quando "publicar"
+
+env:
+  APPNAME: "AcessoFast"
+  # O cidre (dependencia so do Mac) exige 1.81; o Windows segue no 1.75.
+  MAC_RUST_VERSION: "1.81"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "120deac3062162151622ca4860575a33844ba10b"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+
+jobs:
+  preflight:
+    name: Verificar configuracao
+    runs-on: ubuntu-latest
+    outputs:
+      rustdesk: ${{ steps.versoes.outputs.rustdesk }}
+      sha: ${{ steps.versoes.outputs.sha }}
+      versao: ${{ steps.versoes.outputs.versao }}
+      matriz: ${{ steps.matriz.outputs.job }}
+      universal: ${{ steps.matriz.outputs.universal }}
+    steps:
+      # Sem as vars, o sed troca o relay por string VAZIA e o build fica verde entregando um
+      # app que nao conecta em lugar nenhum.
+      - name: Vars obrigatorias
+        run: |
+          erro=0
+          [ -n "${{ vars.RELAY_HOST }}" ] || { echo "::error::RELAY_HOST vazio (aba Variables)."; erro=1; }
+          [ -n "${{ vars.RELAY_PUBKEY }}" ] || { echo "::error::RELAY_PUBKEY vazio (aba Variables)."; erro=1; }
+          exit $erro
+
+      - name: Checkout do app (acessofast-desktop, privado)
+        uses: actions/checkout@v4
+        with:
+          repository: ASPaes/acessofast-desktop
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.DESKTOP_DEPLOY_KEY }}
+          path: desktop
+
+      # A versao do app e a do Windows: data + commit do acessofast-desktop. Calculada uma
+      # vez so, para os dois processadores sairem com o MESMO rotulo.
+      - id: versoes
+        run: |
+          set -euo pipefail
+          rd="$(tr -d '[:space:]' < desktop/versao-rustdesk.txt)"
+          sha="$(git -C desktop rev-parse HEAD)"
+          versao="${{ inputs.versao }}"
+          if [ -z "$versao" ]; then
+            versao="$(date -u +%Y.%m.%d)-${sha::7}"
+          fi
+          echo "$versao" | grep -Eq '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7}$' || { echo "::error::versao invalida: $versao"; exit 1; }
+          # A versao diz de qual commit o app saiu; um rotulo de outro commit seria mentira.
+          [ "${versao##*-}" = "${sha::7}" ] || { echo "::error::a versao $versao nao e do commit ${sha::7}"; exit 1; }
+          echo "rustdesk=$rd" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "versao=$versao" >> "$GITHUB_OUTPUT"
+          echo "::notice::app $versao (acessofast-desktop $sha, RustDesk $rd)"
+
+      - id: matriz
+        run: |
+          # macos-15 e Apple Silicon; macos-15-intel e o Intel. (O macos-14 foi aposentado: "configuration not supported" em 02/12/2026.)
+          arm='{"target":"aarch64-apple-darwin","os":"macos-15","arch":"arm64","extra":"--screencapturekit"}'
+          intel='{"target":"x86_64-apple-darwin","os":"macos-15-intel","arch":"x86_64","extra":""}'
+          uni=false
+          case "${{ inputs.arquiteturas }}" in
+            arm64) m="[$arm]" ;;
+            intel) m="[$intel]" ;;
+            *)     m="[$arm,$intel]"; uni=true ;;
+          esac
+          echo "job=$m" >> "$GITHUB_OUTPUT"
+          echo "universal=$uni" >> "$GITHUB_OUTPUT"
+
+  generate-bridge:
+    needs: preflight
+    uses: ./.github/workflows/bridge.yml
+    with:
+      version: ${{ needs.preflight.outputs.rustdesk }}
+
+  build:
+    name: ${{ matrix.job.arch }}
+    needs: [preflight, generate-bridge]
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.preflight.outputs.matriz) }}
+    env:
+      RD: ${{ github.workspace }}/rustdesk
+      VERSAO_APP: ${{ needs.preflight.outputs.versao }}
+      RELAY_HOST: ${{ vars.RELAY_HOST }}
+      RELAY_PUBKEY: ${{ vars.RELAY_PUBKEY }}
+    steps:
+      - name: Checkout deste repo (marca em alta resolucao)
+        uses: actions/checkout@v4
+        with:
+          path: agente
+
+      - name: Checkout do app (acessofast-desktop, privado)
+        uses: actions/checkout@v4
+        with:
+          repository: ASPaes/acessofast-desktop
+          ref: ${{ needs.preflight.outputs.sha }}
+          ssh-key: ${{ secrets.DESKTOP_DEPLOY_KEY }}
+          path: desktop
+
+      - name: Checkout RustDesk ${{ needs.preflight.outputs.rustdesk }}
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: refs/tags/${{ needs.preflight.outputs.rustdesk }}
+          submodules: recursive
+          path: rustdesk
+
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      # gnu-sed e coreutils: o preparar.sh e o mesmo do Windows (Git Bash), escrito com o sed
+      # e o base64 do GNU. Ficam no PATH so do passo que roda o preparar.
+      - name: Ferramentas de build
+        run: |
+          brew install llvm gnu-sed coreutils
+          command -v pkg-config >/dev/null || brew install pkg-config
+
+      - name: Install NASM 2.16
+        run: |
+          # O brew traz a 3.x, de CLI incompativel; o aom nao compila com ela.
+          wget -q https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          unzip -q nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+
+      - name: Install flutter
+        uses: subosito/flutter-action@v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+
+      - name: Patch flutter
+        run: |
+          cd "$(dirname "$(dirname "$(which flutter)")")"
+          git apply "$RD/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          cd bin
+          sed -i "" -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.MAC_RUST_VERSION }}
+          targets: ${{ matrix.job.target }}
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: app-${{ matrix.job.os }}
+          workspaces: rustdesk -> target
+
+      # ANTES da ponte e do vcpkg: o preparar.sh limpa a arvore do RustDesk (git clean).
+      - name: Marca, servidor, patches e interface nova (preparar.sh, o mesmo do Windows)
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+          APPNAME="$APPNAME" PYTHON=python3 bash desktop/scripts/preparar.sh
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: ./rustdesk
+
+      - name: Ajustes do Mac (macos.sh preparar)
+        run: bash desktop/scripts/macos.sh preparar "$GITHUB_WORKSPACE/agente/branding/icon.png"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          vcpkgJsonGlob: "rustdesk/vcpkg.json"
+          doNotCache: false
+
+      - name: Install vcpkg dependencies
+        working-directory: rustdesk
+        run: |
+          if ! "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r log; do
+              echo "$log:"; echo "======"; cat "$log"; echo "======"
+            done
+            exit 1
+          fi
+
+      - name: Build (build.py --flutter)
+        working-directory: rustdesk
+        run: ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra }}
+
+      - name: Montar (custom_.txt, versao, conferencias, assinatura)
+        run: |
+          set -euo pipefail
+          app="$RD/flutter/build/macos/Build/Products/Release/$APPNAME.app"
+          bash desktop/scripts/macos.sh montar "$app" "$VERSAO_APP"
+          echo "APP_BUNDLE=$app" >> "$GITHUB_ENV"
+
+      # Sai como anotacao (aparece na API publica do repo, o log de run nao).
+      - name: Radiografia do bundle
+        run: |
+          set -euo pipefail
+          app="$APP_BUNDLE"
+          echo "::notice::$(basename "$app") $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist") versao=$(cat "$app/Contents/MacOS/acessofast-versao.txt") arq=$(lipo -archs "$app/Contents/MacOS/$APPNAME") minimo=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist" 2>/dev/null || echo '?')"
+          ls -la "$app/Contents/MacOS/" "$app/Contents/Resources/custom_.txt"
+          du -sh "$app"
+
+      - name: Compactar
+        run: |
+          set -euo pipefail
+          # ditto, e nao zip: preserva links simbolicos dos frameworks e a assinatura.
+          ditto -c -k --keepParent "$APP_BUNDLE" "AcessoFast-${VERSAO_APP}-${{ matrix.job.arch }}.zip"
+          ls -la AcessoFast-*.zip
+
+      - name: Publicar artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: acessofast-app-macos-${{ matrix.job.arch }}
+          path: AcessoFast-*.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Resumo
+        run: |
+          {
+            echo "## App AcessoFast ${VERSAO_APP} para Mac (${{ matrix.job.arch }})"
+            echo
+            echo "acessofast-desktop \`${{ needs.preflight.outputs.sha }}\`, RustDesk ${{ needs.preflight.outputs.rustdesk }}."
+            echo "O .pkg sai do **Build AcessoFast Installer (macOS)**, que pega este run."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Um app so para os dois processadores, assinado com o certificado do AcessoFast.
+  universal:
+    name: Universal e assinatura
+    needs: [preflight, build]
+    if: ${{ needs.preflight.outputs.universal == 'true' }}
+    runs-on: macos-15-intel # a fila de Apple Silicon do GitHub falha por falta de maquina; este passo nao depende do processador
+    env:
+      VERSAO_APP: ${{ needs.preflight.outputs.versao }}
+    steps:
+      - name: Checkout deste repo (assinatura do manifesto)
+        uses: actions/checkout@v4
+        with:
+          path: agente
+
+      - name: Checkout do app (scripts/macos.sh)
+        uses: actions/checkout@v4
+        with:
+          repository: ASPaes/acessofast-desktop
+          ref: ${{ needs.preflight.outputs.sha }}
+          ssh-key: ${{ secrets.DESKTOP_DEPLOY_KEY }}
+          path: desktop
+
+      - name: Baixar os dois apps
+        uses: actions/download-artifact@v4
+        with:
+          pattern: acessofast-app-macos-*
+          path: por-arq
+
+      - name: Juntar (lipo)
+        run: |
+          set -euo pipefail
+          for arq in arm64 x86_64; do
+            z="$(find por-arq -name "AcessoFast-*-$arq.zip" | head -1)"
+            [ -n "$z" ] || { echo "::error::faltou o app $arq"; exit 1; }
+            mkdir -p "app-$arq" && ditto -x -k "$z" "app-$arq"
+          done
+          APPNAME=AcessoFast bash desktop/scripts/macos.sh universal app-arm64/AcessoFast.app app-x86_64/AcessoFast.app AcessoFast.app
+
+      # Chaveiro temporario: a chave privada nao encosta no chaveiro do runner nem sobrevive ao
+      # job. O certificado e nosso (nao da Apple), entao o runner precisa confiar nele para o
+      # codesign aceitar a identidade.
+      - name: Assinar com o certificado do AcessoFast
+        env:
+          P12_BASE64: ${{ secrets.MACOS_APP_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_APP_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "${P12_BASE64:-}" ] || { echo "::error::segredo MACOS_APP_P12 ausente: sem ele o Mac esqueceria as permissoes a cada versao."; exit 1; }
+          KC="$RUNNER_TEMP/af-assinatura.keychain-db"
+          KCPW="$(uuidgen)"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          echo "$P12_BASE64" | base64 -d > "$RUNNER_TEMP/af.p12"
+          security import "$RUNNER_TEMP/af.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/af.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security find-certificate -c AcessoFast -p "$KC" > "$RUNNER_TEMP/af.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/af.pem"
+          ID="$(security find-certificate -c AcessoFast -Z "$KC" | awk '/SHA-1/{print $3; exit}')"
+          echo "::notice::assinando com o certificado AcessoFast (SHA-1 $ID)"
+          APPNAME=AcessoFast bash desktop/scripts/macos.sh assinar AcessoFast.app "$ID"
+          codesign -dvv AcessoFast.app 2>&1 | grep -E "Authority|Identifier|TeamIdentifier" || true
+          codesign -dvv AcessoFast.app 2>&1 | grep -q "Authority=AcessoFast" || { echo "::error::o app nao saiu assinado pelo certificado AcessoFast"; exit 1; }
+          # O agente do Mac so instala app que passa neste requisito (requisitoAssinaturaApp, em
+          # plat_darwin.go). Conferir aqui pega certificado ou identificador trocado ANTES de a
+          # frota inteira recusar a versao nova.
+          REQ="$(sed -n 's/^const requisitoAssinaturaApp = `\(.*\)`$/\1/p' agente/plat_darwin.go)"
+          [ -n "$REQ" ] || { echo "::error::requisitoAssinaturaApp nao encontrado em agente/plat_darwin.go"; exit 1; }
+          codesign --verify -R "=$REQ" AcessoFast.app || { echo "::error::o app assinado NAO passa no requisito do agente ($REQ)"; exit 1; }
+          echo "::notice::o app passa no requisito do agente: $REQ"
+
+      - name: Compactar o universal
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent AcessoFast.app "AcessoFast-${VERSAO_APP}-macos.zip"
+          ls -la AcessoFast-*-macos.zip
+          echo "::notice::app universal $VERSAO_APP: $(lipo -archs AcessoFast.app/Contents/MacOS/AcessoFast), minimo macOS $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' AcessoFast.app/Contents/Info.plist)"
+
+      - name: Publicar artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: acessofast-app-macos-universal
+          path: AcessoFast-*-macos.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Setup Go (assinatura do manifesto)
+        if: inputs.publicar
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agente/go.mod
+
+      # Mesmo esquema do assina-app.yml do Windows: a chave so existe aqui no CI.
+      - name: Release app-${{ needs.preflight.outputs.versao }} e SQL do catalogo (darwin)
+        if: inputs.publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_UPDATE_SIGNING_KEY: ${{ secrets.AGENT_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          TAG="app-$VERSAO_APP"
+          ARQ="AcessoFast-${VERSAO_APP}-macos.zip"
+          SHA256="$(shasum -a 256 "$ARQ" | cut -d' ' -f1)"
+          SIG="$(cd agente && go run ./tools/sign-manifest -produto app -version "$VERSAO_APP" -sha256 "$SHA256")"
+          printf '%s\n' "$SIG" > assinatura-app-macos.txt
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest=false --prerelease \
+              --title "App AcessoFast $VERSAO_APP" \
+              --notes "Versao do app AcessoFast instalada pelo agente (atualiza_app.go). Publicar nao instala nada: so o alvo em client_releases/address_book instala." \
+              || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          fi
+          gh release upload "$TAG" "$ARQ" assinatura-app-macos.txt --clobber --repo "$GITHUB_REPOSITORY"
+          URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$ARQ"
+          SQL="insert into public.client_releases (version, platform, url, sha256, signature, notes) values ('$VERSAO_APP', 'darwin', '$URL', '$SHA256', '$SIG', 'app AcessoFast $VERSAO_APP (Mac)');"
+          echo "::group::SQL para catalogar o Mac"
+          echo "$SQL"
+          echo "::endgroup::"
+          {
+            echo "## App AcessoFast $VERSAO_APP para Mac publicado"
+            echo
+            echo "Catalogar (nao instala nada; a tela Atualizacoes libera Windows e Mac juntos quando as duas linhas existem):"
+            echo '```sql'
+            echo "$SQL"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+

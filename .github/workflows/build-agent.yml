@@ -73,7 +73,10 @@ jobs:
           # (AAAA.MM.DD) de proposito: o painel ordena builds por comparacao de
           # string, sem semver. O sha7 e a procedencia — dado o rotulo que uma
           # maquina reporta, da pra achar o commit exato que rodou nela.
-          VERSION="$(date -u +%Y.%m.%d)-${GITHUB_SHA::7}"
+          # Data do COMMIT (UTC), e nao do build: o agente do Windows e o do Mac compilam em
+          # workflows separados, e um par que cruzasse a meia-noite UTC sairia com versoes
+          # diferentes. Com o mesmo rotulo, uma liberacao na tela Atualizacoes vale para os dois.
+          VERSION="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y.%m.%d)-${GITHUB_SHA::7}"
           LDFLAGS="$LDFLAGS -X main.version=${VERSION}"
           echo "::notice::version=${VERSION}"
           # Exportado pros passos de release usarem o MESMO valor. Recalcular la
@@ -140,10 +143,16 @@ jobs:
           # 2026-08-15 e ficou quebrado ate 08-17. Sao dois canais distintos:
           # release do agente alimenta o auto-update; instalador e para gente, e
           # sai de um release proprio, publicado a mao.
-          gh release create "${AGENT_VERSION}" acessofast-agent.exe \
-            --title "Agente ${AGENT_VERSION}" \
-            --notes "Build automatico de ${GITHUB_SHA}. Publicar no catalogo com o SQL do resumo do job. Este release NAO contem instalador." \
-            --latest=false
+          # O release e o MESMO do agente do Mac (build-agent-macos.yml), que pode chegar antes:
+          # cria se ainda nao existe e sobe o binario de qualquer jeito.
+          if ! gh release view "${AGENT_VERSION}" >/dev/null 2>&1; then
+            gh release create "${AGENT_VERSION}" \
+              --title "Agente ${AGENT_VERSION}" \
+              --notes "Build automatico de ${GITHUB_SHA}. Publicar no catalogo com o SQL do resumo do job. Este release NAO contem instalador." \
+              --latest=false \
+              || gh release view "${AGENT_VERSION}" >/dev/null
+          fi
+          gh release upload "${AGENT_VERSION}" acessofast-agent.exe --clobber
 
           URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${AGENT_VERSION}/acessofast-agent.exe"
 
